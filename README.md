@@ -1,74 +1,38 @@
-# PixLite Mk3 TouchDesigner Plugin
+# PixLite Mk3 for TouchDesigner
 
-A community-built TouchDesigner component for real-time control and pixel-data
-workflows with Advatek PixLite Mk3 controllers.
+Bring generative visuals and interactive installations to life on PixLite Mk3. This [Advatek Community Labs](https://www.advateklighting.com/advatek-community-labs) component lets you manage controllers, monitor their status and send live pixel data from your TouchDesigner network.
+
+[Explore TouchDesigner by Derivative](https://derivative.ca/product) · [Learn TouchDesigner](https://derivative.ca/learn)
 
 > [!IMPORTANT]
-> This is an early-stage, unofficial community project. It is not supported by
-> Advatek Lighting, and features or compatibility may change.
+> This is a community project, not an officially supported Advatek integration. It targets PixLite WebSocket API v1.7; exact TouchDesigner builds and controller firmware compatibility have not been formally qualified.
 
-## What it does
+## What you can do
 
-The component connects TouchDesigner to a PixLite Mk3 controller over its
-WebSocket API. It can:
+- Send pixel data from a TouchDesigner POP using Art-Net or sACN.
+- Read and adjust system, pixel-output and auxiliary-port settings.
+- Identify controllers, run test patterns and view controller statistics.
 
-- read and update system, pixel-output and auxiliary-port settings;
-- control test mode and monitor controller statistics;
-- send pixel data from a TouchDesigner POP; and
-- support interactive visuals, prototyping and show-control workflows.
+The WebSocket API handles controller management; Art-Net or sACN carries the live pixels. The Input page can infer addressing from the first pixel output or accept manual settings.
 
-## Compatibility
+## Try it
 
-- Advatek PixLite Mk3 controllers
-- PixLite WebSocket API v1.7
-- Windows or macOS
-- A TouchDesigner build with Python extensions and WebSocket DAT support
-- A network connection between TouchDesigner and the PixLite controller
+You need a PixLite Mk3 and TouchDesigner on Windows or macOS, with POPs, Python extensions and WebSocket DAT support.
 
-Exact TouchDesigner build compatibility has not yet been formally qualified.
-Use a current production build and report any compatibility problems through
-[GitHub Issues](https://github.com/advatekcommunitylabs/PixLite-Mk3-TouchDesigner/issues).
+1. [Download the repository](https://github.com/advatekcommunitylabs/PixLite-Mk3-TouchDesigner/archive/refs/heads/main.zip) or clone it.
+2. Extract it and run `.\setup.ps1` (Windows PowerShell) or `bash setup.sh` (macOS Terminal) from the repository root.
+3. Restart TouchDesigner to load the `TD_PIXLITE` environment variable. Keep the extracted folder in place.
+4. Add [`tox/Pixlite.tox`](tox/Pixlite.tox) to a spare project. Enter the controller IP address and credentials on the **Connection** page and connect.
+5. Read the controller settings first. Select your **Pixel Data POP** on the **Input** page and match the data source, local network interface and addressing to the controller. Check output at low intensity.
 
-## Installation
+Use a trusted control network; the component connects over unencrypted WebSocket (`ws://`). Test on a spare controller or back up settings before changing its patch. Changes can affect live output, and saving writes them to the controller.
 
-1. Download or clone this repository.
-2. From the repository root, run the setup script for your operating system:
-   - Windows PowerShell: `.\setup.ps1`
-   - macOS Terminal: `bash setup.sh`
-3. Restart TouchDesigner so it can read the `TD_PIXLITE` environment variable.
-4. Add [`tox/Pixlite.tox`](tox/Pixlite.tox) to your TouchDesigner project.
-5. On the component's **Connection** page, enter the PixLite controller's IP
-   address and credentials.
-6. Connect the component, configure the required outputs or input source, and
-   begin your workflow.
+## Project status and community
 
-## Project status
+The source and component are available here. See the [changelog](CHANGELOG.md) for version 1.2.0; there is no separately tagged release package yet.
 
-This project is suitable for experimentation, live visuals and rapid
-prototyping. Review the [changelog](CHANGELOG.md) for recent changes before
-updating an existing project.
+Share your workflows, report issues or contribute improvements through [GitHub Issues](https://github.com/advatekcommunitylabs/PixLite-Mk3-TouchDesigner/issues) and pull requests against `main`. Thanks to the [community contributors](https://github.com/advatekcommunitylabs/PixLite-Mk3-TouchDesigner/graphs/contributors).
 
-## Contributing
+Advatek Technical Support does not cover Community Labs projects. For official PixLite documentation and product support, visit [Advatek Lighting](https://www.advateklighting.com).
 
-Bug reports, improvements and pull requests are welcome.
-
-- Open an issue before starting a substantial change.
-- Create feature and fix branches from `main`.
-- Open pull requests against `main`.
-- Reference the related issue in the pull request when one exists.
-
-## Contributors
-
-This project is maintained by its community contributors. See the
-[GitHub contributors](https://github.com/advatekcommunitylabs/PixLite-Mk3-TouchDesigner/graphs/contributors)
-for individual authorship and contribution history.
-
-## Support and disclaimer
-
-This plugin is not affiliated with or supported by Advatek Lighting. For
-official product documentation and support, visit
-[Advatek Lighting](https://www.advateklighting.com).
-
-## License
-
-Licensed under the [MIT License](LICENSE).
+[MIT License](LICENSE).
