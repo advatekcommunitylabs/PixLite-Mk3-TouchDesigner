@@ -1,8 +1,16 @@
 from json import loads, dumps
+from ipaddress import IPv4Address
 import traceback
 import hashlib
 import base64
 import time
+import re
+from queue import Queue, Empty
+from threading import Thread
+from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
+from urllib.parse import urlencode
+from uuid import uuid4
+
 
 from CallbacksExt import CallbacksExt
 from TDStoreTools import StorageManager
@@ -15,7 +23,69 @@ from PixliteSystem import PixliteSystemMixin
 from PixliteAuxPort import PixliteAuxPortMixin
 from PixliteInput import PixliteInputMixin
 
-TDF = op.TDModules.mod.TDFunctions
+# Only advertise the API versions whose published contracts this client implements.
+_MIN_MINOR = 7
+_MAX_MINOR = 9
+_READ_REQUESTS = {'version', 'constantRead', 'configRead', 'statusRead', 'statisticRead'}
+_STATUS_REQUESTS = {'statusRead', 'modeLive', 'modeTestData', 'identify'}
+_RESULT_KEYS = {'constantRead': 'constant', 'configRead': 'config',
+                'configChange': 'config', 'statusRead': 'status',
+                'statisticRead': 'statistic', 'modeLive': 'status',
+                'modeTestData': 'status', 'identify': 'status'}
+
+
+def _api_minor(version):
+    if not isinstance(version, dict) or version.get('prodFamilyName') != 'PixLite Mk3':
+        raise ValueError('Not a PixLite Mk3 version response')
+    if not isinstance(version.get('prodName'), str) or not version['prodName']:
+        raise ValueError('Missing controller model')
+    if not isinstance(version.get('fwVer'), str) or not version['fwVer']:
+        raise ValueError('Missing firmware version')
+    versions = version.get('apiVer')
+    if not isinstance(versions, list):
+        raise ValueError('Missing API version range')
+    ranges = [v.get('min') for v in versions if isinstance(v, dict) and v.get('maj') == 'v1']
+    if len(ranges) != 1:
+        raise ValueError('No unambiguous v1 API range')
+    r = ranges[0]
+    if (not isinstance(r, list) or len(r) != 2 or
+            any(type(x) is not int or x < 0 for x in r) or r[0] > r[1]):
+        raise ValueError('Invalid API version range')
+    minor = min(r[1], _MAX_MINOR)
+    if minor < max(r[0], _MIN_MINOR):
+        raise ValueError('No supported API version in common')
+    return minor
+
+
+def _mac(constants):
+    dev = constants.get('dev', {})
+    if not isinstance(dev, dict):
+        raise ValueError('Invalid device constants')
+    value = dev.get('macAddr')
+    if not isinstance(value, str) or not re.fullmatch(
+            r'(?:[0-9A-Fa-f]{12}|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5})', value):
+        raise ValueError('Invalid controller MAC')
+    return value.replace('-', '').upper()
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError('Version endpoint redirected')
+
+
+def _probe_version(host):
+    # Direct local request, no proxy, credentials, redirects or TD objects.
+    opener = build_opener(ProxyHandler({}), _NoRedirect())
+    with opener.open('http://' + host + '/ver', timeout=2) as response:
+        raw = response.read(65537)
+    if len(raw) > 65536:
+        raise ValueError('Version response too large')
+    obj = loads(raw)
+    if not isinstance(obj, dict) or obj.get('resp') != 'version' or 'err' in obj:
+        raise ValueError('Invalid version response')
+    version = obj.get('result')
+    _api_minor(version)
+    return version
 
 
 class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTestModeMixin, PixliteStatisticsMixin, PixlitePixelOutputsMixin, PixlitePixelDataMixin, PixliteInputMixin):
@@ -80,236 +150,520 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
         self.websocketDat = ownerComp.op('websocket')
 
         # Message ID counter for request/response correlation
-        self._messageId = 0
+        self._messageId = uuid4().int & 0xffffffff
 
         # Pending requests awaiting responses: {id: {callback, timestamp, request_type}}
         self._pendingRequests = {}
 
-        # Connection state
-        self._connected = False
+        self._connected = False  # authenticated, identity and config confirmed
         self._connecting = False
-
-        # Check if already connected (handles extension reinit while connected)
-        # If websocket is active and we have stored config data, assume still connected
-        if self.websocketDat.par.active.eval() and self.Data.get('config'):
-            self._connected = True
-            self._UpdateConnectionStatus('Connected')
-
-        # Subscription tracking
+        self._socketOpen = False
+        self._configFresh = False
+        self._generation = 0
+        self._instanceToken = uuid4().hex
+        self.ownerComp.store("_pixliteSession", self._instanceToken)
+        self._awaitingSocket = False
+        self._configRefreshPending = False
+        self._closing = False
+        self._statSerial = 0
+        self._statusEpoch = 0
         self._subscriptions = set()
-
-        # Flag to prevent feedback loop when syncing from device
+        self._statsWanted = False
+        self._statsRequestEpoch = 0
+        self._serverDisconnecting = False
         self._syncingFromDevice = False
+        self._sessionTarget = None
+        self._expectedMac = None
+        self._version = None
+        self._probe = None
+        self._reconnectPending = False
 
-        # If we already have data (e.g., after reinit), sync parameters
-        if self.Data.get('constants'):
-            self.UpdatePortCount()
-            self.PopulatePixelTypeMenu()
-        if self.Data.get('config'):
-            self._SyncSystemConfigFromDevice(self.Data['config'])
-            self._SyncAuxPortConfigFromDevice(self.Data['config'])
-            self._SyncPixelConfigFromDevice(self.Data['config'])
-            self._SyncPixelDataFromDevice(self.Data['config'])
+        # Stored snapshots are not proof of an active or newly authenticated
+        # socket. Close any previous DAT session on extension reinitialisation.
+        self.websocketDat.par.active = False
+        self._ClearSnapshots()
+        self._UpdateConnectionStatus('Disconnected')
 
-        # Auto-connect if enabled
         if self.ownerComp.par.Autoconnect.eval():
-            run(self.Connect, delayMilliSeconds=500)
+            generation = self._generation
+            run(lambda: self._ConnectIfCurrent(generation), delayMilliSeconds=500, wallTime=True)
 
     # =========================================================================
     # Internal Helper Methods
     # =========================================================================
 
     def _NextMessageId(self):
-        """Generate next unique message ID for request tracking."""
-        self._messageId += 1
-        if self._messageId > 4294967295:
-            self._messageId = 1
-        return self._messageId
+        while True:
+            self._messageId = self._messageId % 4294967295 + 1
+            if self._messageId not in self._pendingRequests:
+                return self._messageId
+
+    def _OwnsComponent(self):
+        return self.ownerComp.fetch("_pixliteSession", None) == self._instanceToken
+
+    def _ConnectionInputs(self):
+        par = self.ownerComp.par
+        return (par.Websocketnetaddress.eval().strip(), par.Username.eval(),
+                par.Password.eval())
 
     def _BuildWebSocketUrl(self):
-        """
-        Build the WebSocket URL with authentication.
-        Format: ws://[ip]/v1.7?user=admin&auth=[Base64URL(SHA256(password))]
-        """
-        ip = self.ownerComp.par.Websocketnetaddress.eval()
-        api_version = self.ownerComp.par.Apiversion.eval()
-        username = self.ownerComp.par.Username.eval()
-        password = self.ownerComp.par.Password.eval()
+        host, user, password = self._sessionTarget
+        query = {'user': user}
+        auth_required = self._version.get('authReqd') if user == 'admin' else (
+            self._version.get('operUser', {}).get('authReqd'))
+        if type(auth_required) is not bool:
+            raise ValueError('Invalid authentication capability')
+        if auth_required:
+            if not password:
+                raise ValueError('Password required')
+            query['auth'] = base64.urlsafe_b64encode(
+                hashlib.sha256(password.encode('utf-8')).digest()
+            ).rstrip(b'=').decode('ascii')
+        return f"ws://{host}/v1.{_api_minor(self._version)}?{urlencode(query)}"
 
-        # SHA256 hash of password, then Base64URL encode
-        password_bytes = password.encode('utf-8')
-        sha256_hash = hashlib.sha256(password_bytes).digest()
-        # Base64URL encoding (URL-safe, no padding)
-        auth_hash = base64.urlsafe_b64encode(sha256_hash).rstrip(b'=').decode('ascii')
+    def _ClearSnapshots(self):
+        self._configFresh = False
+        for key in ('config', 'status', 'statistics', 'constants', 'version'):
+            self.Data[key] = None
+        self._InvalidateStatistics()
+        self._InvalidateStatus()
 
-        url = f"ws://{ip}/{api_version}?user={username}&auth={auth_hash}"
+    def _InvalidateStatus(self):
+        self._statusEpoch += 1
+        self.Data['status'] = None
+        self._DisarmTestMode()
 
-        return url
+    def _InvalidateStatistics(self):
+        self._statSerial += 1
+        self.Data['statistics'] = None
+        self._SyncStatisticsToParams(None)
+
+    def _PublishStatistics(self, stats):
+        if (not isinstance(stats, dict) or not isinstance(stats.get('dev'), dict)
+                or not isinstance(stats.get('pixData'), dict)):
+            raise ValueError('Invalid statistics object')
+        # Validate the public statistics fields displayed by this component.
+        # Missing optional metrics aren't measurements, and unknown fields stay
+        # untouched in the original statistic object.
+        def numeric(v):
+            return type(v) in (int, float) and -16777216 <= v <= 4294967295
+
+        def unsigned(v):
+            return type(v) is int and 0 <= v <= 4294967295
+
+        def ipv4(v):
+            # Table 69 uses dotted-decimal IPv4 strings, including 0.0.0.0.
+            # Don't accept integer input, shorthand, CIDR, IPv6 or bad octets.
+            if not isinstance(v, str):
+                return False
+            try:
+                IPv4Address(v)
+                return True
+            except ValueError:
+                return False
+
+        def array(values, size, validate):
+            return (isinstance(values, list) and
+                    (type(size) is not int or len(values) == size) and
+                    all(validate(v) for v in values))
+
+        capability = (self.Data.get('constants') or {}).get('dev', {})
+        dev, pixels = stats['dev'], stats['pixData']
+        temp = dev.get('temp', {})
+        temp_fields = ('current', 'min', 'max')
+        pixel_fields = ('inFrmRate', 'outFrmRate', 'recFrmRate', 'overrun')
+        if (not isinstance(temp, dict)
+                or any(not numeric(temp[k]) for k in temp_fields if k in temp)
+                or ('cpu' in dev and (not numeric(dev['cpu']) or not 0 <= dev['cpu'] <= 100))
+                or ('bankVolt' in dev and not array(dev['bankVolt'], capability.get('pwrBanksIn'), unsigned))
+                or any(not unsigned(pixels[k]) for k in pixel_fields if k in pixels)
+                or ('extSync' in pixels and type(pixels['extSync']) is not bool)
+                or not (any(k in temp for k in temp_fields) or 'cpu' in dev or dev.get('bankVolt'))
+                or not any(k in pixels for k in (*pixel_fields, 'extSync'))):
+            raise ValueError('Malformed or empty statistics value')
+        # Omitted diagnostics are unavailable; malformed present fields must
+        # not appear as a healthy zero error count.
+        diag = stats.get('diag', {})
+        net = stats.get('net', {})
+        if (not isinstance(diag, dict)
+                or ('errCnt' in diag and not unsigned(diag['errCnt']))
+                or ('err' in diag and not isinstance(diag['err'], str))
+                or not isinstance(net, dict)
+                or any(not ipv4(net[k])
+                       for k in ('ipAddr', 'netmask', 'gateway') if k in net)):
+            raise ValueError('Malformed diagnostics or network statistics')
+        # The power arrays refer to physical ports, not expanded data outputs.
+        if capability.get('pwrOut') is True:
+            power = stats.get('pixPwrOuts', {})
+            ports = capability['pixPorts']
+            if (not isinstance(power, dict)
+                    or ('current' in power and not array(power['current'], ports, unsigned))
+                    or ('fuseGood' in power and not array(power['fuseGood'], ports, lambda v: type(v) is bool))):
+                raise ValueError('Malformed power statistics')
+        self._SyncStatisticsToParams(stats)
+        self.Data['statistics'] = stats
+        self._statSerial += 1
+        serial = self._statSerial
+        generation = self._generation
+        ttl = max(10, int(self.ownerComp.par.Statsinterval.eval()) * 2 + 2)
+        run(lambda: self._ExpireStatistics(generation, serial), delayMilliSeconds=ttl * 1000, wallTime=True)
+
+    def _ExpireStatistics(self, generation, serial):
+        if self._OwnsComponent() and generation == self._generation and serial == self._statSerial:
+            self._InvalidateStatistics()
+
+    def _CheckTarget(self):
+        if not self._OwnsComponent():
+            return False
+        if self._sessionTarget is not None and self._ConnectionInputs() != self._sessionTarget:
+            self.Disconnect()
+            self._UpdateConnectionStatus('Connection settings changed; reconnect manually')
+            return False
+        return True
+
+    def _ExpireRequest(self, msg_id, generation):
+        if not self._OwnsComponent() or generation != self._generation:
+            return
+        pending = self._pendingRequests.pop(msg_id, None)
+        if pending:
+            self._CompleteError(pending, {'code': -1, 'msg': 'Request timed out'})
+
+    def _CompleteError(self, pending, error):
+        if pending['request_type'] in ('constantRead', 'configRead', 'configChange'):
+            self._configFresh = False
+        if pending['request_type'] == 'constantRead':
+            self.Data['constants'] = None
+        if pending['request_type'] == 'statisticRead':
+            self._InvalidateStatistics()
+        if (pending['request_type'] in _STATUS_REQUESTS and
+                pending.get('status_epoch') == self._statusEpoch):
+            self._InvalidateStatus()
+        if pending['callback']:
+            try:
+                pending['callback'](None, error)
+            except Exception:
+                print('PixLite: request callback failed')
+        self._OnError(pending['request_type'], error)
+        self._RefreshIfPending(pending['request_type'])
 
     def _SendRequest(self, request_name, params=None, callback=None):
-        """
-        Send a request to the device and track it for response correlation.
-
-        Args:
-            request_name: API method name (e.g., 'configRead')
-            params: Optional dict of parameters
-            callback: Optional callback function(result, error)
-
-        Returns:
-            message_id: The ID of the sent request
-        """
-        if not self._connected:
+        def reject(message):
+            error = {'code': -1, 'msg': message}
             if callback:
-                callback(None, {'code': -1, 'msg': 'Not connected'})
+                callback(None, error)
+            self._OnError(request_name, error)
             return None
 
+        if not self._socketOpen or self._serverDisconnecting or not self._CheckTarget():
+            return reject('Not connected')
+        if request_name not in _READ_REQUESTS and (not self._connected or not self._configFresh or self._configRefreshPending
+                or any(p['request_type'] == 'constantRead' for p in self._pendingRequests.values())):
+            return reject('Wait for a fresh controller configuration')
+        if request_name == 'configRead' and any(p['request_type'] in ('configRead', 'configChange') for p in self._pendingRequests.values()):
+            self._configRefreshPending = True
+            return reject('Configuration refresh already in progress')
+        if request_name == 'configChange' and not self._CanChangeConfig(params):
+            return reject('Pixel format or capabilities are not supported by this editor')
+        if request_name == 'modeTestData' and not self._ValidTestFilters(params):
+            return reject('Test filter is outside the confirmed controller capabilities')
+        if len(self._pendingRequests) >= 256:
+            return reject('Too many pending requests')
+
         msg_id = self._NextMessageId()
-
-        message = {
-            'req': request_name,
-            'id': msg_id
-        }
-        if params:
+        message = {'req': request_name, 'id': msg_id}
+        if params is not None:
             message['params'] = params
+        if request_name in ('configRead', 'configChange'):
+            self._configFresh = False
 
-        # Track pending request
-        self._pendingRequests[msg_id] = {
-            'callback': callback,
-            'timestamp': time.time(),
-            'request_type': request_name
-        }
-
-        # Send via websocket
-        self.websocketDat.sendText(dumps(message))
-
+        pending = {'callback': callback, 'request_type': request_name, 'deadline': time.monotonic() + 5}
+        if request_name in _STATUS_REQUESTS:
+            self._statusEpoch += 1
+            pending['status_epoch'] = self._statusEpoch
+            if request_name != 'statusRead':
+                # Wait for the acknowledgement before another parameter edit
+                # can reapply a test. Do not change the user's selection here.
+                self.Data['status'] = None
+        self._pendingRequests[msg_id] = pending
+        generation = self._generation
+        try:
+            sent = self.websocketDat.sendText(dumps(message, separators=(',', ':'), allow_nan=False))
+            # TouchDesigner's WebsocketDAT returns a negative value on error.
+            if type(sent) is int and sent < 0:
+                raise OSError('WebSocket send failed')
+        except Exception:
+            unsent = self._pendingRequests.pop(msg_id, None)
+            if unsent is not None:
+                self._CompleteError(unsent, {'code': -1, 'msg': 'Request send failed'})
+            return None
+        run(lambda: self._ExpireRequest(msg_id, generation), delayMilliSeconds=5000, wallTime=True)
         return msg_id
 
+    def _CanChangeConfig(self, params):
+        # This editor has an RGB/RGBW UI and does not expose five-channel
+        # color order, gamma or test controls. Never write a truncated config.
+        config = self.Data.get('config') or {}
+        pix = config.get('pix', {})
+        if (pix.get('colorType') not in ('RGB', 'RGBW') or pix.get('inFormat') not in ('8Bit', '16BitHL', '16BitLH')
+                or pix.get('dataSrc') not in ('Art-Net', 'sACN')
+                or pix.get('liveIntSrc', '') not in ('', 'Art-Net', 'sACN')
+                or self._PixelType(pix.get('pixType')) is None):
+            return False
+        if not isinstance(params, dict):
+            return False
+        update = params.get('config', {})
+        if not isinstance(update, dict):
+            return False
+        if 'pix' in update:
+            fields = update['pix']
+            if not isinstance(fields, dict):
+                return False
+            selected = dict(pix, **fields)
+            capability = self._PixelType(selected.get('pixType'))
+            if not capability:
+                return False
+            if (selected.get('colorType') not in ('RGB', 'RGBW') or selected.get('colorType') not in capability.get('colorTypes', [])
+                    or selected.get('dataSrc') not in ('Art-Net', 'sACN')
+                    or selected.get('liveIntSrc', '') not in ('', 'Art-Net', 'sACN')):
+                return False
+            fmt = selected.get('inFormat')
+            if fmt not in ('8Bit', '16BitHL', '16BitLH') or (fmt != '8Bit' and capability.get('bitRes', 0) <= 8):
+                return False
+            if selected.get('expand') and capability.get('canExpand') is not True:
+                return False
+        if 'auxPort' in update:
+            def first(obj, name, default):
+                values = obj.get(name)
+                return values[0] if isinstance(values, list) and values else default
+            aux = config.get('auxPort', {})
+            fields = update['auxPort']
+            if not isinstance(fields, dict):
+                return False
+            if self.Data['constants']['dev'].get('auxPorts', 0) == 0:
+                return False
+            for key, supported in (('colorType', ('RGB', 'RGBW')), ('inFormat', ('8Bit', '16BitHL', '16BitLH')),
+                                   ('dataSrc', ('', 'Art-Net', 'sACN')), ('liveIntSrc', ('', 'Art-Net', 'sACN'))):
+                if first(aux, key, supported[0]) not in supported or first(fields, key, supported[0]) not in supported:
+                    return False
+        if 'pixPort' in update:
+            if not isinstance(update['pixPort'], dict):
+                return False
+            color = (update.get('pix', {}) or {}).get('colorType', pix['colorType'])
+            orders = update['pixPort'].get('colorOrder', [])
+            if not isinstance(orders, list) or any(not isinstance(v, str) or sorted(v) != sorted(color) for v in orders):
+                return False
+        return True
+
     def _HandleResponse(self, data):
-        """Route incoming response to appropriate handler based on message ID."""
         msg_id = data.get('id')
-
-        if msg_id and msg_id in self._pendingRequests:
-            pending = self._pendingRequests.pop(msg_id)
-
-            if 'err' in data:
-                # Error response
-                error = data['err']
-                if pending['callback']:
-                    pending['callback'](None, error)
-                self._OnError(pending['request_type'], error)
+        if type(msg_id) is not int:
+            return
+        pending = self._pendingRequests.get(msg_id)
+        if not pending:
+            return
+        self._pendingRequests.pop(msg_id)
+        if time.monotonic() >= pending['deadline']:
+            self._CompleteError(pending, {'code': -1, 'msg': 'Request timed out'})
+            return
+        request_type = pending['request_type']
+        error = None
+        if data.get('resp') != request_type or ('err' in data and 'result' in data):
+            error = {'code': -1, 'msg': 'Invalid response envelope'}
+        elif 'err' in data:
+            err = data['err']
+            error = err if (isinstance(err, dict) and type(err.get('code')) is int
+                            and isinstance(err.get('msg'), str)) else {
+                'code': -1, 'msg': 'Invalid error response'}
+        else:
+            result = data.get('result', {})
+            if not isinstance(result, dict):
+                error = {'code': -1, 'msg': 'Invalid result object'}
+            elif request_type in _RESULT_KEYS and not isinstance(result.get(_RESULT_KEYS[request_type]), dict):
+                error = {'code': -1, 'msg': 'Missing response object'}
+        if error is not None:
+            self._CompleteError(pending, error)
+            return
+        if request_type in _STATUS_REQUESTS and pending.get('status_epoch') != self._statusEpoch:
+            # A newer notification or request is authoritative. During the
+            # handshake, a valid newer status can satisfy the initial read.
+            if request_type == 'statusRead' and self._connecting and self.Data.get('status') is not None:
+                result = dict(result, status=self.Data['status'])
             else:
-                # Success response
-                result = data.get('result', {})
-                if pending['callback']:
-                    pending['callback'](result, None)
-                self._OnResponse(data.get('resp', pending['request_type']), result)
+                self._CompleteError(pending, {'code': -1, 'msg': 'Status response superseded'})
+                return
+        try:
+            self._OnResponse(request_type, result)
+        except Exception:
+            self._CompleteError(pending, {'code': -1, 'msg': 'Invalid response content'})
+            return
+        if pending['callback']:
+            try:
+                pending['callback'](result, None)
+            except Exception:
+                print('PixLite: request callback failed')
+        self._RefreshIfPending(request_type)
+
+    def _RefreshIfPending(self, request_type):
+        if request_type in ('configRead', 'configChange') and self._connected and self._configRefreshPending:
+            self._configRefreshPending = False
+            self.GetConfig()
 
     def _HandleNotification(self, data):
-        """Handle incoming notifications (unsolicited messages from device)."""
         notify_type = data.get('notify')
         params = data.get('params', {})
-
+        if (notify_type == 'statusChange' and self._socketOpen and
+                (self._connecting or self._connected) and not self._serverDisconnecting):
+            self._statusEpoch += 1
+            try:
+                self._AcceptStatus(params.get('status') if isinstance(params, dict) else None)
+            except Exception:
+                self._InvalidateStatus()
+                return
+            self.DoCallback('onStatusChanged', {'ownerComp': self.ownerComp, 'status': self.Data['status']})
+            return
+        if not isinstance(notify_type, str) or not isinstance(params, dict):
+            return
+        if notify_type == 'disconnect':
+            self._serverDisconnecting = True
+            self._configFresh = False
+            self._InvalidateStatistics()
+            self._InvalidateStatus()
+            self.DoCallback('onServerDisconnect', {
+                'ownerComp': self.ownerComp, 'reason': params.get('reason', 'unknown')
+            })
+            # Do not attempt any more writes while awaiting the close event.
+            self._configFresh = False
+            return
+        if not self._connected or self._serverDisconnecting:
+            return
         if notify_type == 'statisticSub':
-            # Statistics notification - data is in params.statistic
-            stats = params.get('statistic', params)
-            self.Data['statistics'] = stats
-            self._SyncStatisticsToParams(stats)
+            if not self._statsWanted or 'statistic' not in self._subscriptions:
+                return
+            try:
+                self._PublishStatistics(params.get('statistic'))
+            except ValueError:
+                self._InvalidateStatistics()
+                return
             self.DoCallback('onStatistics', {
-                'ownerComp': self.ownerComp,
-                'statistics': stats
+                'ownerComp': self.ownerComp, 'statistics': self.Data['statistics']
             })
         elif notify_type == 'configChange':
-            # Config changed externally, refresh
-            self.GetConfig()
-            self.DoCallback('onConfigChanged', {
-                'ownerComp': self.ownerComp,
-                'params': params
-            })
-        elif notify_type == 'statusChange':
-            status = params.get('status', params)
-            self.Data['status'] = status
-            self._SyncTestModeFromStatus(status)
-            self.DoCallback('onStatusChanged', {
-                'ownerComp': self.ownerComp,
-                'status': status
-            })
-        elif notify_type == 'disconnect':
-            # Server-initiated disconnect
-            self.DoCallback('onServerDisconnect', {
-                'ownerComp': self.ownerComp,
-                'reason': params.get('reason', 'unknown')
-            })
+            # Refresh the full configuration rather than merging partial values.
+            if any(p['request_type'] in ('configRead', 'configChange') for p in self._pendingRequests.values()):
+                self._configRefreshPending = True
+                self._configFresh = False
+            else:
+                self.GetConfig()
+            self.DoCallback('onConfigChanged', {'ownerComp': self.ownerComp, 'params': params})
         else:
-            # Unknown notification type
             self.DoCallback('onNotification', {
-                'ownerComp': self.ownerComp,
-                'type': notify_type,
-                'params': params
+                'ownerComp': self.ownerComp, 'type': notify_type, 'params': params
             })
+
+    def _AcceptStatus(self, status):
+        if (not isinstance(status, dict) or not isinstance(status.get('mode'), str)
+                or not status['mode']
+                or ('params' in status and not isinstance(status['params'], dict))):
+            raise ValueError('Invalid controller status')
+        if status['mode'] == 'testData':
+            params = status.get('params', {})
+            if not isinstance(params.get('op'), str) or not params['op']:
+                raise ValueError('Invalid test operation')
+            if params['op'] == 'setColor':
+                color = params.get('color')
+                max_value = {'8Bit': 255, '16Bit': 65535}.get(params.get('colorRes', '8Bit'))
+                configured = (self.Data.get('config') or {}).get('pix', {}).get('colorType')
+                expected = {'RGB': 3, 'RGBW': 4, 'RGBWX': 5}.get(configured, 3)
+                if (not isinstance(color, list) or not expected <= len(color) <= 5
+                        or max_value is None
+                        or any(type(v) is not int or not 0 <= v <= max_value for v in color)):
+                    raise ValueError('Malformed test color')
+            if not self._ValidTestFilters(params):
+                raise ValueError('Test filter is outside the confirmed controller capabilities')
+        self._SyncTestModeFromStatus(status)
+        self.Data['status'] = status
+
+    def _AcceptConstants(self, constants):
+        dev = constants.get('dev', {})
+        if (not isinstance(dev, dict) or dev.get('prodFamilyName') != 'PixLite Mk3'
+                or dev.get('prodName') != self._version['prodName']
+                or type(dev.get('pixPorts')) is not int or not 1 <= dev['pixPorts'] <= 255
+                or type(dev.get('maxPixUnis')) is not int or not 0 <= dev['maxPixUnis'] <= 255
+                or not isinstance(constants.get('pixTypes'), list)):
+            raise ValueError('Invalid controller constants')
+        identity = _mac(constants)
+        if self._expectedMac is not None and identity != self._expectedMac:
+            self.Disconnect()
+            self._UpdateConnectionStatus('Controller identity changed; reconnect manually')
+            raise ValueError('Controller identity changed')
+        self._expectedMac = identity
+        self._configFresh = False
+        self.Data['constants'] = constants
+        if not any(isinstance(pt, dict) and isinstance(pt.get('pixType'), str)
+                and self._PixelType(pt['pixType']) for pt in constants['pixTypes']):
+            raise ValueError('No valid pixel capabilities')
+        self.PopulatePixelTypeMenu()
+        self.UpdatePortCount()
+
+    def _AcceptConfig(self, config):
+        if not isinstance(config, dict) or any(not isinstance(config.get(k), dict)
+                for k in ('dev', 'net', 'pix', 'pixPort')):
+            raise ValueError('Invalid controller configuration')
+        pix = config['pix']
+        if (not all(isinstance(pix.get(k), str) for k in ('pixType', 'colorType', 'inFormat'))
+                or type(pix.get('expand')) is not bool):
+            raise ValueError('Invalid pixel configuration')
+        # Don't fill absent active-port arrays with defaults, then write those
+        # defaults back to the controller. Ignore unknown future fields.
+        known = ('desc', 'startUni', 'startCh', 'pixCount', 'nullPix', 'zigZag',
+                 'group', 'intensity', 'reverse', 'colorOrder')
+        count = self.Data['constants']['dev']['pixPorts'] * (2 if pix['expand'] else 1)
+        for name in known:
+            values = config['pixPort'].get(name)
+            expected = str if name in ('desc', 'colorOrder') else (bool if name == 'reverse' else int)
+            if (not isinstance(values, list) or len(values) < count or
+                    any(type(v) is not expected for v in values[:count])):
+                raise ValueError('Invalid active port array')
+        if 'auxPort' in config and not isinstance(config['auxPort'], dict):
+            raise ValueError('Invalid auxiliary configuration')
+        self._UpdateDeviceInfo(config)
+        self._SyncSystemConfigFromDevice(config)
+        self._SyncAuxPortConfigFromDevice(config)
+        self._SyncPixelConfigFromDevice(config)
+        self._SyncPixelDataFromDevice(config)
+        self.Data['config'] = config
+        self._configFresh = True
+        # A configuration change can narrow the bounds of an earlier test.
+        status = self.Data.get('status') or {}
+        if status.get('mode') == 'testData' and not self._ValidTestFilters(status.get('params')):
+            self._InvalidateStatus()
 
     def _OnResponse(self, response_type, result):
-        """Handle successful responses and update stored data."""
-        if response_type == 'configRead':
-            config = result.get('config', result)
-            self.Data['config'] = config
-            self._UpdateDeviceInfo(config)
-            self._SyncSystemConfigFromDevice(config)
-            self._SyncAuxPortConfigFromDevice(config)
-            self._SyncPixelConfigFromDevice(config)
-            self._SyncPixelDataFromDevice(config)
-            self.DoCallback('onConfigRead', {
-                'ownerComp': self.ownerComp,
-                'config': config
-            })
-        elif response_type == 'statusRead':
-            status = result.get('status', result)
-            self.Data['status'] = status
-            self._SyncTestModeFromStatus(status)
-            self.DoCallback('onStatusRead', {
-                'ownerComp': self.ownerComp,
-                'status': status
-            })
+        if response_type in ('configRead', 'configChange'):
+            self._AcceptConfig(result['config'])
+            name = 'onConfigRead' if response_type == 'configRead' else 'onConfigChangeResponse'
+            self.DoCallback(name, {'ownerComp': self.ownerComp, 'config': self.Data['config'], 'result': result})
         elif response_type == 'constantRead':
-            constants = result.get('constant', result)
-            self.Data['constants'] = constants
-            self.PopulatePixelTypeMenu()
-            self.UpdatePortCount()
-            self.DoCallback('onConstantsRead', {
-                'ownerComp': self.ownerComp,
-                'constants': constants
-            })
-        elif response_type == 'ver':
+            self._AcceptConstants(result['constant'])
+            self.DoCallback('onConstantsRead', {'ownerComp': self.ownerComp, 'constants': self.Data['constants']})
+        elif response_type == 'version':
+            if (_api_minor(result) != _api_minor(self._version) or
+                    any(result[k] != self._version[k] for k in ('prodName', 'fwVer'))):
+                raise ValueError('Controller changed during connection')
             self.Data['version'] = result
-            self.DoCallback('onVersionRead', {
-                'ownerComp': self.ownerComp,
-                'version': result
-            })
+            self.DoCallback('onVersionRead', {'ownerComp': self.ownerComp, 'version': result})
         elif response_type == 'statisticRead':
-            stats = result.get('statistic', result)
-            self.Data['statistics'] = stats
-            self._SyncStatisticsToParams(stats)
-            self.DoCallback('onStatisticsRead', {
-                'ownerComp': self.ownerComp,
-                'statistics': stats
-            })
-        elif response_type == 'identify':
-            self.DoCallback('onIdentify', {
-                'ownerComp': self.ownerComp,
-                'result': result
-            })
-        elif response_type == 'configChange':
-            self.DoCallback('onConfigChangeResponse', {
-                'ownerComp': self.ownerComp,
-                'result': result
-            })
+            self._PublishStatistics(result['statistic'])
+            self.DoCallback('onStatisticsRead', {'ownerComp': self.ownerComp, 'statistics': self.Data['statistics']})
+        elif response_type in ('statusRead', 'modeLive', 'modeTestData', 'identify'):
+            self._AcceptStatus(result['status'])
+            name = 'onIdentify' if response_type == 'identify' else 'onStatusRead'
+            self.DoCallback(name, {'ownerComp': self.ownerComp, 'status': self.Data['status'], 'result': result})
 
     def _OnError(self, request_type, error):
-        """Handle error responses."""
-        print(f"Pixlite API Error [{request_type}]: {error.get('msg', error)}")
+        print(f"PixLite API Error [{request_type}]: {error.get('code', -1)}")
         self.DoCallback('onError', {
-            'ownerComp': self.ownerComp,
-            'requestType': request_type,
-            'error': error
+            'ownerComp': self.ownerComp, 'requestType': request_type, 'error': error
         })
 
     def _UpdateConnectionStatus(self, status):
@@ -328,73 +682,84 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
     # WebSocket Callbacks (called from websocket_callbacks DAT)
     # =========================================================================
 
-    def onConnectWebsocket(self, dat):
-        """Called when WebSocket connection is established."""
+    def _Handshake(self, index, result=None, error=None):
+        if not self._connecting or not self._socketOpen:
+            return
+        if error:
+            self.Disconnect()
+            self._UpdateConnectionStatus('Controller handshake failed; reconnect manually')
+            return
+        requests = (self.GetVersion, self.GetConstants, self.GetConfig, self.GetStatus)
+        if index < len(requests):
+            requests[index](lambda result, error: self._Handshake(index + 1, result, error))
+            return
         self._connected = True
         self._connecting = False
         self._UpdateConnectionStatus('Connected')
-
-        print(f"Pixlite connected to {self.ownerComp.par.Websocketnetaddress.eval()}")
-
-        # Initial data fetch sequence
-        self.GetVersion()
-        self.GetConstants()
-        self.GetConfig()
-        self.GetStatus()
-
-        # Start statistics subscription if toggle is already enabled
+        self._RefreshIfPending('configRead')
         if self.ownerComp.par.Statssubscribe.eval():
-            interval_sec = self.ownerComp.par.Statsinterval.eval()
-            self.SubscribeStatistics(interval_sec)
-
-        # Fire callback
+            self.SubscribeStatistics(self.ownerComp.par.Statsinterval.eval())
         self.DoCallback('onConnect', {'ownerComp': self.ownerComp})
 
-    def onDisconnectWebsocket(self, dat):
-        """Called when WebSocket connection is closed."""
-        was_connected = self._connected
+    def onConnectWebsocket(self, dat):
+        if not self._awaitingSocket or not self._connecting or self._socketOpen or not self._CheckTarget():
+            return
+        self._awaitingSocket = False
+        self._socketOpen = True
+        self._UpdateConnectionStatus('Checking controller...')
+        self._Handshake(0)
+
+    def _ResetConnection(self):
+        self._generation += 1
         self._connected = False
         self._connecting = False
-        self._UpdateConnectionStatus('Disconnected')
-
-        # Clear pending requests with error
-        for msg_id, pending in list(self._pendingRequests.items()):
-            if pending['callback']:
-                pending['callback'](None, {'code': -1, 'msg': 'Disconnected'})
+        self._socketOpen = False
+        self._reconnectPending = False
+        self._awaitingSocket = False
+        self._configRefreshPending = False
+        self._probe = None
+        pending = list(self._pendingRequests.values())
         self._pendingRequests.clear()
         self._subscriptions.clear()
+        self._statsWanted = False
+        self._statsRequestEpoch += 1
+        self._serverDisconnecting = False
+        self._ClearSnapshots()
+        self._UpdateConnectionStatus('Disconnected')
+        for item in pending:
+            self._CompleteError(item, {'code': -1, 'msg': 'Disconnected'})
 
-        print("Pixlite disconnected")
-
-        # Fire callback
+    def onDisconnectWebsocket(self, dat):
+        if not self._OwnsComponent() or not (self._socketOpen or self._awaitingSocket):
+            return
+        was_connected = self._connected
+        target = self._sessionTarget
+        should_reconnect = was_connected and self.ownerComp.par.Reconnect.eval()
+        self._ResetConnection()
         self.DoCallback('onDisconnect', {'ownerComp': self.ownerComp})
-
-        # Auto-reconnect if enabled and was previously connected
-        if was_connected and self.ownerComp.par.Reconnect.eval():
-            delay = self.ownerComp.par.Reconnectdelay.eval()
+        if should_reconnect and target == self._ConnectionInputs():
+            delay = max(0, self.ownerComp.par.Reconnectdelay.eval())
+            generation = self._generation
+            self._reconnectPending = True
             self._UpdateConnectionStatus(f'Reconnecting in {delay}s...')
-            run(self.Connect, delayMilliSeconds=int(delay * 1000))
+            run(lambda: self._ConnectIfCurrent(generation, True), delayMilliSeconds=int(delay * 1000), wallTime=True)
 
     def onReceiveTextWebsocket(self, dat, rowIndex, message):
-        """Called when a text message is received."""
+        if not self._socketOpen or self._serverDisconnecting or not self._CheckTarget():
+            return
         try:
             data = loads(message)
-
+            if not isinstance(data, dict):
+                return
             if 'resp' in data or 'err' in data:
-                # This is a response to a request
                 self._HandleResponse(data)
             elif 'notify' in data:
-                # This is a notification
                 self._HandleNotification(data)
             else:
-                # Unknown message type
-                self.DoCallback('onMessage', {
-                    'ownerComp': self.ownerComp,
-                    'message': data
-                })
-        except Exception as e:
-            print(f"Pixlite: Error parsing message: {e}")
-            print(f"Raw message: {message[:200]}")
+                self.DoCallback('onMessage', {'ownerComp': self.ownerComp, 'message': data})
+        except Exception:
+            # Don't log arbitrary received messages (could contain credentials).
+            print('PixLite: invalid WebSocket message')
 
     def onReceiveBinaryWebsocket(self, dat, contents):
         """Called when binary data is received."""
@@ -412,51 +777,104 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
         pass
 
     def onMonitorMessageWebsocket(self, dat, message):
-        """Called for WebSocket status/debug messages."""
-        msg_lower = message.lower()
-        if 'connecting' in msg_lower:
+        # Monitor text can contain the authenticated URL; never print it.
+        if self._connecting and 'connecting' in message.lower():
             self._UpdateConnectionStatus('Connecting...')
-        elif 'error' in msg_lower or 'failed' in msg_lower:
-            self._UpdateConnectionStatus(f'Error')
-            print(f"Pixlite WebSocket: {message}")
 
     # =========================================================================
     # Public API Methods - Connection
     # =========================================================================
 
-    def Connect(self):
-        """
-        Connect to the PixLite controller.
-        Builds URL with authentication and activates WebSocket.
-        """
-        if self._connected:
-            print("Pixlite: Already connected")
-            return
+    def _ConnectIfCurrent(self, generation, reconnecting=False):
+        if self._OwnsComponent() and generation == self._generation:
+            self.Connect(_reconnecting=reconnecting)
 
-        if self._connecting:
-            print("Pixlite: Connection already in progress")
+    def Connect(self, _reconnecting=False):
+        if not self._OwnsComponent() or self._closing or self._connected or self._connecting:
             return
-
+        if _reconnecting and self._sessionTarget != self._ConnectionInputs():
+            self._reconnectPending = False
+            return
+        if not _reconnecting:
+            self._expectedMac = None
+        self._generation += 1
+        generation = self._generation
+        self._sessionTarget = self._ConnectionInputs()
+        self._reconnectPending = False
         self._connecting = True
-        self._UpdateConnectionStatus('Connecting...')
+        self._UpdateConnectionStatus('Checking API version...')
+        host, user, _password = self._sessionTarget
+        if (not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?', host)
+                or '..' in host or user not in ('admin', 'oper')):
+            self.Disconnect()
+            self._UpdateConnectionStatus('Invalid controller address or user')
+            return
+        result = Queue(maxsize=1)
+        self._probe = (generation, time.monotonic() + 4, result)
 
-        # Build and set the WebSocket URL
-        url = self._BuildWebSocketUrl()
-        self.websocketDat.par.netaddress = url
-        self.websocketDat.par.active = True
+        def worker():
+            try:
+                result.put((_probe_version(host), None))
+            except Exception:
+                result.put((None, 'Version check failed or unsupported API'))
 
-        print(f"Pixlite: Connecting to {self.ownerComp.par.Websocketnetaddress.eval()}...")
+        Thread(target=worker, daemon=True).start()
+        run(lambda: self._PollProbe(generation), delayMilliSeconds=50, wallTime=True)
+
+    def _PollProbe(self, generation):
+        if not self._OwnsComponent() or generation != self._generation or self._probe is None or not self._CheckTarget():
+            return
+        _, deadline, result = self._probe
+        try:
+            version, error = result.get_nowait()
+        except Empty:
+            if time.monotonic() >= deadline:
+                self.Disconnect()
+                self._UpdateConnectionStatus('Version check timed out')
+                return
+            run(lambda: self._PollProbe(generation), delayMilliSeconds=50, wallTime=True)
+            return
+        self._probe = None
+        if error:
+            self.Disconnect()
+            self._UpdateConnectionStatus(error)
+            return
+        self._version = version
+        try:
+            if self._sessionTarget[1] == 'oper' and (
+                    not isinstance(version.get('operUser'), dict)
+                    or version['operUser'].get('en') is not True):
+                raise ValueError('Operator user disabled')
+            url = self._BuildWebSocketUrl()
+            self.ownerComp.par.Apiversion.val = f'v1.{_api_minor(version)}'
+            self.websocketDat.par.netaddress = url
+            self._awaitingSocket = True
+            self.websocketDat.par.active = True
+        except (ValueError, TypeError, KeyError, AttributeError):
+            self.Disconnect()
+            self._UpdateConnectionStatus('Version or authentication settings invalid')
+            return
+        run(lambda: self._ExpireConnect(generation), delayMilliSeconds=6000, wallTime=True)
+
+    def _ExpireConnect(self, generation):
+        if self._OwnsComponent() and generation == self._generation and self._connecting and not self._socketOpen:
+            self.Disconnect()
+            self._UpdateConnectionStatus('WebSocket connection timed out')
 
     def Disconnect(self):
-        """Disconnect from the PixLite controller."""
-        self.websocketDat.par.active = False
-        self._connected = False
-        self._connecting = False
-        self._UpdateConnectionStatus('Disconnected')
+        # Invalidate locally before deactivating the DAT (which may call close).
+        if not self._OwnsComponent() or self._closing:
+            return
+        self._closing = True
+        try:
+            self._ResetConnection()
+            self.websocketDat.par.active = False
+            self._sessionTarget = None
+        finally:
+            self._closing = False
 
     def IsConnected(self):
-        """Return True if currently connected."""
-        return self._connected
+        return self._connected and self._CheckTarget()
 
     # =========================================================================
     # Public API Methods - Data Retrieval
@@ -467,28 +885,28 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
         Request full device configuration.
         Result stored in self.Data['config']
         """
-        return self._SendRequest('configRead', callback=callback)
+        return self._SendRequest('configRead', params={'path': ['']}, callback=callback)
 
     def GetStatus(self, callback=None):
         """
         Request device status.
         Result stored in self.Data['status']
         """
-        return self._SendRequest('statusRead', callback=callback)
+        return self._SendRequest('statusRead', params={'path': ['']}, callback=callback)
 
     def GetConstants(self, callback=None):
         """
         Request device constants (model, capabilities, etc.).
         Result stored in self.Data['constants']
         """
-        return self._SendRequest('constantRead', callback=callback)
+        return self._SendRequest('constantRead', params={'path': ['']}, callback=callback)
 
     def GetVersion(self, callback=None):
         """
         Request API version info.
         Result stored in self.Data['version']
         """
-        return self._SendRequest('ver', callback=callback)
+        return self._SendRequest('version', callback=callback)
 
     # =========================================================================
     # Public API Methods - Device Control
@@ -535,9 +953,11 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
         if not self._connected:
             print("Pixlite: Not connected, cannot refresh")
             return
-        self.GetConfig()
-        self.GetStatus()
-        self.GetConstants()
+        def refreshed(result, error):
+            if error is None and self._connected:
+                self.GetConfig()
+                self.GetStatus()
+        self.GetConstants(refreshed)
 
     def Restart(self, callback=None):
         """Restart the device."""

@@ -24,7 +24,7 @@ PAGES = {
     'Connection': [
         # Connection section
         {'name': 'Websocket', 'type': 'header', 'label': 'Connection'},
-        {'name': 'Apiversion', 'type': 'str', 'default': 'v1.7', 'label': 'API Version', 'readOnly': True},
+        {'name': 'Apiversion', 'type': 'str', 'default': '', 'label': 'API Version', 'readOnly': True},
         {'name': 'Websocketnetaddress', 'type': 'str', 'default': '', 'label': 'IP Address'},
 
         # Authentication section
@@ -151,6 +151,7 @@ PAGES = {
         {'name': 'Statsinterval', 'type': 'float', 'default': 1.0, 'label': 'Interval (sec)',
          'min': 1, 'max': 255, 'clampMin': True, 'clampMax': True},
         {'name': 'Statsrefresh', 'type': 'pulse', 'label': 'Refresh'},
+        {'name': 'Statsvalid', 'type': 'toggle', 'default': False, 'label': 'Statistics Current', 'readOnly': True},
 
         {'name': 'Statsheaderdevice', 'type': 'header', 'label': 'Device'},
         {'name': 'Statstemp', 'type': 'float', 'default': 0, 'label': 'Temperature °C', 'readOnly': True},
@@ -162,7 +163,7 @@ PAGES = {
         {'name': 'Statsheaderframerates', 'type': 'header', 'label': 'Frame Rates'},
         {'name': 'Statsoutfps', 'type': 'int', 'default': 0, 'label': 'Output FPS', 'readOnly': True},
         {'name': 'Statsinfps', 'type': 'int', 'default': 0, 'label': 'Input FPS', 'readOnly': True},
-        {'name': 'Statsrecfps', 'type': 'int', 'default': 0, 'label': 'Received FPS', 'readOnly': True},
+        {'name': 'Statsrecfps', 'type': 'int', 'default': 0, 'label': 'Recorded FPS', 'readOnly': True},
         {'name': 'Statsextsync', 'type': 'str', 'default': '', 'label': 'External Sync', 'readOnly': True},
 
         {'name': 'Statsheadernetwork', 'type': 'header', 'label': 'Network'},
@@ -243,14 +244,15 @@ PAGES = {
         {'name': 'Pixdatasrc', 'type': 'menu', 'default': 'Art-Net', 'label': 'Data Source',
          'menuNames': ['Art-Net', 'sACN'], 'menuLabels': ['Art-Net', 'sACN']},
         {'name': 'Pixinformat', 'type': 'menu', 'default': '8Bit', 'label': 'Input Resolution',
-         'menuNames': ['8Bit', '16Bit'], 'menuLabels': ['8 Bit', '16 Bit']},
+         'menuNames': ['8Bit', '16BitHL', '16BitLH'], 'menuLabels': ['8 Bit', '16 Bit (High/Low)', '16 Bit (Low/High)']},
         {'name': 'Pixspanuni', 'type': 'toggle', 'default': True, 'label': 'Split Pixels Across Universes'},
         {'name': 'Pixautopatch', 'type': 'toggle', 'default': False, 'label': 'Auto Patch'},
 
         # Status section (read-only)
         {'name': 'Headerdatastatus', 'type': 'header', 'label': 'Status'},
         {'name': 'Pixusedpixels', 'type': 'int', 'default': 0, 'label': 'Pixels Used', 'readOnly': True},
-        {'name': 'Pixremainpixels', 'type': 'int', 'default': 0, 'label': 'Pixels Remaining', 'readOnly': True},
+        {'name': 'Pixremainpixels', 'type': 'int', 'default': 0, 'label': 'RGB8 Port Headroom (Estimate)', 'readOnly': True},
+        {'name': 'Pixcapacity', 'type': 'str', 'default': '', 'label': 'Controller Pixel Capacity', 'readOnly': True},
         {'name': 'Pixuseduni', 'type': 'int', 'default': 0, 'label': 'Universes Used', 'readOnly': True},
         {'name': 'Pixremainuni', 'type': 'int', 'default': 0, 'label': 'Universes Remaining', 'readOnly': True},
 
@@ -314,7 +316,7 @@ PAGES = {
          'enableExpr': "me.par.Auxmode.eval() == 'DMX512Out'"},
 
         {'name': 'Auxinformat', 'type': 'menu', 'default': '8Bit', 'label': 'Output Color Resolution',
-         'menuNames': ['8Bit', '16Bit'], 'menuLabels': ['8 Bit', '16 Bit'],
+         'menuNames': ['8Bit', '16BitHL', '16BitLH'], 'menuLabels': ['8 Bit', '16 Bit (High/Low)', '16 Bit (Low/High)'],
          'enableExpr': "me.par.Auxmode.eval() == 'DMX512Out'"},
 
         {'name': 'Auxcolororder', 'type': 'menu', 'default': 'RGB', 'label': 'Output Color Order',

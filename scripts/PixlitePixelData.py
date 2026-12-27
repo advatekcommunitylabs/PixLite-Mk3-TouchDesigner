@@ -36,12 +36,15 @@ class PixlitePixelDataMixin:
 
         # Build the pixPort config with the specific field as an array
         # We need to send the full array for this field
-        currentConfig = self.Data.get('config', {}).get('pixPort', {})
-        currentArray = list(currentConfig.get(field, []))
-
-        # Ensure array is long enough
-        while len(currentArray) <= portIndex:
-            currentArray.append(self._GetDefaultForField(field))
+        currentConfig = (self.Data.get('config') or {}).get('pixPort', {})
+        if field not in ('desc', 'startUni', 'startCh', 'pixCount', 'nullPix',
+                         'zigZag', 'group', 'intensity', 'reverse', 'colorOrder'):
+            return None
+        currentArray = currentConfig.get(field)
+        if (type(portIndex) is not int or not 0 <= portIndex < self._GetPortCount()
+                or not isinstance(currentArray, list) or portIndex >= len(currentArray)):
+            return None
+        currentArray = list(currentArray)
 
         currentArray[portIndex] = value
 
@@ -56,7 +59,7 @@ class PixlitePixelDataMixin:
         portCount = self._GetPortCount()
         if hasattr(self.ownerComp.seq, 'Port'):
             seq = self.ownerComp.seq.Port
-            if seq.numBlocks != portCount:
+            if portCount and seq.numBlocks != portCount:
                 seq.numBlocks = portCount
 
     # =========================================================================
@@ -65,9 +68,11 @@ class PixlitePixelDataMixin:
 
     def _GetPortCount(self):
         """Get current port count from constants, considering expand mode."""
-        constants = self.Data.get('constants', {})
+        constants = self.Data.get('constants') or {}
         dev = constants.get('dev', {})
-        basePorts = dev.get('pixPorts', 4)
+        basePorts = dev.get('pixPorts')
+        if type(basePorts) is not int or not 1 <= basePorts <= 255:
+            return 0
 
         # Check if expand mode is enabled
         if hasattr(self.ownerComp.par, 'Pixexpand') and self.ownerComp.par.Pixexpand.eval():
@@ -136,6 +141,7 @@ class PixlitePixelDataMixin:
         if hasattr(self.ownerComp.seq, 'Port'):
             seq = self.ownerComp.seq.Port
             seq.numBlocks = portCount
+            self._SetPortColorMenus(self.ownerComp.par.Pixcolortype.eval())
 
             # Sync each block
             for i in range(portCount):
@@ -178,7 +184,13 @@ class PixlitePixelDataMixin:
         if hasattr(block.par, 'Portreverse'):
             block.par.Portreverse.val = getVal('reverse', False)
         if hasattr(block.par, 'Portcolororder'):
-            block.par.Portcolororder.val = getVal('colorOrder', 'RGB')
+            value = getVal('colorOrder', 'RGB')
+            par = block.par.Portcolororder
+            names = list(par.menuNames or [])
+            if value not in names:
+                par.menuNames = names + [value]
+                par.menuLabels = names + [value]
+            par.val = value
 
     def _GetPortIndexFromPar(self, par):
         """Extract port index from sequence parameter name (e.g., 'Port0portstartuni' -> 0)."""
@@ -198,7 +210,7 @@ class PixlitePixelDataMixin:
 
     def _UpdateStatusParams(self):
         """Calculate and update status parameters (used/remaining) from UI values."""
-        constants = self.Data.get('constants', {})
+        constants = self.Data.get('constants') or {}
 
         # Calculate total pixels from UI sequence parameters
         totalPixels = 0
@@ -207,23 +219,36 @@ class PixlitePixelDataMixin:
             for i in range(seq.numBlocks):
                 totalPixels += int(seq[i].par.Portpixels.eval())
 
-        # Get max pixels from constants
+        # The old dev.maxPixs value is a deprecated per-port maximum, not
+        # the device total. Report the actual type's RGB8 limits and only
+        # estimate remaining port capacity for RGB8 (universe limits are separate).
         dev = constants.get('dev', {})
-        maxPixels = dev.get('maxPixs', 4080)
-
-        self.ownerComp.par.Pixusedpixels = totalPixels
-        self.ownerComp.par.Pixremainpixels = max(0, maxPixels - totalPixels)
-
-        # Calculate universes used
-        # Each universe = 512 channels, RGB = 3 channels per pixel, RGBW = 4
+        cap = self._PixelType(self.ownerComp.par.Pixtype.eval())
         colorType = self.ownerComp.par.Pixcolortype.eval()
-        channelsPerPixel = 4 if colorType == 'RGBW' else 3
+        inFormat = self.ownerComp.par.Pixinformat.eval()
+        expanded = self.ownerComp.par.Pixexpand.eval()
+        base = (cap.get('pixMaxExp' if expanded else 'pixMax') if cap else None)
+        self.ownerComp.par.Pixusedpixels = totalPixels
+        self.ownerComp.par.Pixremainpixels.label = 'RGB8 Port Headroom (Estimate)'
+        rgb8 = colorType == 'RGB' and inFormat == '8Bit' and type(base) is int
+        self.ownerComp.par.Pixremainpixels = max(0, base * self._GetPortCount() - totalPixels) if rgb8 else 0
+        if cap:
+            self.ownerComp.par.Pixcapacity = (
+                f"RGB8 max per port: {cap['pixMax']}; expanded: {cap['pixMaxExp']}. "
+                + ('Headroom is a port-only estimate.' if rgb8 else 'RGB8 headroom not applicable.')
+            )
+        else:
+            self.ownerComp.par.Pixcapacity = 'Read controller capabilities first.'
+
+        # Existing aggregate estimate (not a complete address/overlap validator).
+        channelsPerPixel = {'RGB': 3, 'RGBW': 4, 'RGBWX': 5}.get(colorType, 0)
+        if inFormat in ('16BitHL', '16BitLH'):
+            channelsPerPixel *= 2
+        elif inFormat != '8Bit':
+            channelsPerPixel = 0
         totalChannels = totalPixels * channelsPerPixel
         universesUsed = (totalChannels + 511) // 512 if totalChannels > 0 else 0
-
-        # Max universes from constants
-        maxUniverses = dev.get('maxPixUnis', 24)
-
+        maxUniverses = dev.get('maxPixUnis', 0)
         self.ownerComp.par.Pixuseduni = universesUsed
         self.ownerComp.par.Pixremainuni = max(0, maxUniverses - universesUsed)
 
@@ -242,8 +267,10 @@ class PixlitePixelDataMixin:
         spanUni = self.ownerComp.par.Pixspanuni.eval()
 
         # Channels per pixel
-        channels_per_pixel = 4 if colorType == 'RGBW' else 3
-        if inFormat == '16Bit':
+        channels_per_pixel = {'RGB': 3, 'RGBW': 4}.get(colorType)
+        if not channels_per_pixel or inFormat not in ('8Bit', '16BitHL', '16BitLH'):
+            return None
+        if inFormat in ('16BitHL', '16BitLH'):
             channels_per_pixel *= 2
 
         # Start from port 0's values
@@ -256,7 +283,11 @@ class PixlitePixelDataMixin:
             block = seq[i]
             pixCount = block.par.Portpixels.eval()
             nullPix = block.par.Portnullpix.eval()
-            totalChannels = (pixCount + nullPix) * channels_per_pixel
+            group = block.par.Portgroup.eval()
+            if not 0 <= nullPix <= pixCount or group < 1:
+                return None
+            inputPixels = (pixCount - nullPix + group - 1) // group
+            totalChannels = inputPixels * channels_per_pixel
 
             if totalChannels == 0:
                 continue  # Skip ports with no pixels
@@ -271,9 +302,15 @@ class PixlitePixelDataMixin:
                     currentUni += 1
                     currentCh = 1
             else:
-                # Each port starts at channel 1 of next universe
-                universesUsed = (totalChannels + 511) // 512
-                currentUni += universesUsed
+                # Each port starts at channel 1 of the next universe. The
+                # remaining complete pixels in the first universe depend on
+                # its start channel; the unused tail is never consumed.
+                capacity = 512 // channels_per_pixel
+                if not 1 <= currentCh <= capacity * channels_per_pixel or (currentCh - 1) % channels_per_pixel:
+                    return None
+                usedFirst = capacity - (currentCh - 1) // channels_per_pixel
+                remaining = max(0, inputPixels - usedFirst)
+                currentUni += 1 + (remaining + capacity - 1) // capacity
                 currentCh = 1
 
         return {'startUni': currentUni, 'startCh': currentCh}
