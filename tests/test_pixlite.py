@@ -452,6 +452,169 @@ class ExtensionTests(unittest.TestCase):
         self.reply({'statistic': {'dev': {'cpu': 0}, 'pixData': {'outFrmRate': 0}}})
         self.assertTrue(self.owner.par.Statsvalid.eval())
 
+    def test_optional_statistics_labels_distinguish_absent_and_zero(self):
+        self.handshake()
+        self.ext.GetStatistics()
+        self.reply({'statistic': {'dev': {'cpu': 0}, 'pixData': {'outFrmRate': 0}}})
+        self.assertTrue(self.owner.par.Statsvalid.eval())
+        self.assertEqual(self.owner.par.Statscpu.eval(), 0)
+        self.assertEqual(self.owner.par.Statsoutfps.eval(), 0)
+        self.assertEqual(self.owner.par.Statscpu.label, 'CPU %')
+        self.assertEqual(self.owner.par.Statsoutfps.label, 'Output FPS')
+        for key in ('Statstemp', 'Statstempmin', 'Statstempmax', 'Statsinfps',
+                    'Statserrcount', 'Statsbankvolt', 'Statspwrfuse', 'Statsipaddr'):
+            with self.subTest(key=key):
+                self.assertIn('Unavailable', getattr(self.owner.par, key).label)
+        sample = copy.deepcopy(STATS)
+        sample['diag'] = {'errCnt': 0, 'err': ''}
+        self.ext.GetStatistics()
+        self.reply({'statistic': sample})
+        self.assertEqual(self.owner.par.Statstemp.eval(), 0)
+        self.assertEqual(self.owner.par.Statstemp.label, 'Temperature °C')
+        self.assertEqual(self.owner.par.Statserrcount.eval(), 0)
+        self.assertEqual(self.owner.par.Statserrcount.label, 'Error Count')
+        self.assertEqual(self.owner.par.Statserrmsg.eval(), '')
+        self.assertEqual(self.owner.par.Statserrmsg.label, 'Last Error')
+        self.ext._InvalidateStatistics()
+        self.assertFalse(self.owner.par.Statsvalid.eval())
+        self.assertIn('Unavailable', self.owner.par.Statstemp.label)
+        self.assertIn('Unavailable', self.owner.par.Statserrcount.label)
+
+    def test_malformed_present_diagnostics_reject_read_and_subscription(self):
+        self.handshake()
+        for diag in ([], None, {'errCnt': -5}, {'errCnt': True}, {'errCnt': 1.5},
+                     {'errCnt': 2**32}, {'err': []}, {'err': None}):
+            with self.subTest(diag=diag):
+                self.ext.GetStatistics()
+                self.reply({'statistic': STATS})
+                self.ext.GetStatistics()
+                self.reply({'statistic': dict(STATS, diag=diag)})
+                self.assertIsNone(self.ext.Data['statistics'])
+                self.assertFalse(self.owner.par.Statsvalid.eval())
+        self.ext.SubscribeStatistics()
+        self.reply()
+        self.ext._HandleNotification({'notify': 'statisticSub',
+            'params': {'statistic': STATS}})
+        self.assertTrue(self.owner.par.Statsvalid.eval())
+        self.ext._HandleNotification({'notify': 'statisticSub',
+            'params': {'statistic': dict(STATS, diag={'errCnt': -5, 'err': []})}})
+        self.assertIsNone(self.ext.Data['statistics'])
+        self.assertFalse(self.owner.par.Statsvalid.eval())
+
+    def test_controller_test_filter_bounds_standard_and_expanded(self):
+        # Table 44: filters use capability limits, not the configured 30 pixels.
+        v = version(model='PixLite E16-S Mk3')
+        c = constants(model=v['prodName'], count=16)
+        self.handshake(v, c, config(count=16))
+        for expanded, ports, pixels in ((False, 16, 1020), (True, 32, 510)):
+            self.ext.GetConfig()
+            self.reply({'config': config(count=16, expand=expanded)})
+            for port, pixel in ((0, 0), (1, 31), (ports, pixels)):
+                with self.subTest(expanded=expanded, port=port, pixel=pixel):
+                    active = {'mode': 'testData', 'params': {'op': 'setColor',
+                        'color': [1, 2, 3], 'pixPortNum': port, 'pixNum': pixel}}
+                    self.ext._HandleNotification({'notify': 'statusChange',
+                        'params': {'status': active}})
+                    self.assertEqual(self.ext.Data['status'], active)
+                    self.assertEqual(self.owner.par.Testmode.eval(), 'setColor')
+                    self.assertIsNotNone(self.ext.SetTestMode('setColor', [1, 2, 3],
+                        pixPortNum=port, pixNum=pixel))
+                    self.reply({'status': active})
+            for port, pixel in ((ports + 1, 0), (0, pixels + 1), (999, 999999),
+                                (-1, 0), (0, -1), (True, 0), (0, 1.5), ('1', 1)):
+                with self.subTest(expanded=expanded, port=port, pixel=pixel):
+                    bad = {'mode': 'testData', 'params': {'op': 'setColor',
+                        'color': [1, 2, 3], 'pixPortNum': port, 'pixNum': pixel}}
+                    self.ext._HandleNotification({'notify': 'statusChange',
+                        'params': {'status': bad}})
+                    self.assertIsNone(self.ext.Data['status'])
+                    self.assertEqual(self.owner.par.Testmode.eval(), 'disabled')
+                    before = len(self.owner.socket.sent)
+                    self.ext.par_Testcolorr(self.owner.par.Testcolorr)
+                    self.assertIsNone(self.ext.SetTestMode('setColor', [1, 2, 3],
+                        pixPortNum=port, pixNum=pixel))
+                    self.assertIsNone(self.ext.SendRequest('modeTestData', bad['params']))
+                    self.assertEqual(len(self.owner.socket.sent), before)
+
+    def test_filter_limits_are_selected_from_confirmed_capabilities(self):
+        c = constants()
+        protocol = c['pixTypes'][1]
+        protocol.update(canExpand=True, pixMax=1020, pixMaxExp=510)
+        self.handshake(c=c, cfg=config(typ='Example16', color='RGBW'))
+        for expand, color, fmt, maximum in (
+            (False, 'RGBW', '8Bit', 768), (True, 'RGBW', '8Bit', 384),
+            (False, 'RGBWX', '8Bit', 612), (True, 'RGBWX', '8Bit', 306),
+            (False, 'RGB', '16BitHL', 510), (True, 'RGB', '16BitLH', 255),
+            (False, 'RGBW', '16BitLH', 384), (True, 'RGBW', '16BitHL', 192),
+        ):
+            with self.subTest(expand=expand, color=color, fmt=fmt):
+                self.ext.GetConfig()
+                self.reply({'config': config(typ='Example16', color=color, fmt=fmt, expand=expand)})
+                self.assertIsNotNone(self.ext.SetTestMode('rgbwCycle', pixPortNum=8 if expand else 4,
+                                                         pixNum=maximum))
+                self.reply({'status': {'mode': 'testData', 'params': {'op': 'rgbwCycle'}}})
+                before = len(self.owner.socket.sent)
+                self.assertIsNone(self.ext.SetTestMode('rgbwCycle', pixNum=maximum + 1))
+                self.assertEqual(len(self.owner.socket.sent), before)
+        # Unknown capabilities and an in-progress refresh cannot arm test edits.
+        self.ext.GetConfig()
+        self.ext._HandleNotification({'notify': 'statusChange', 'params': {
+            'status': {'mode': 'testData', 'params': {'op': 'rgbwCycle', 'pixNum': 1}}}})
+        self.assertIsNone(self.ext.Data['status'])
+        self.reply({'config': config(typ='Unknown')})
+        before = len(self.owner.socket.sent)
+        self.assertIsNone(self.ext.SetTestMode('rgbwCycle', pixNum=0))
+        self.assertEqual(len(self.owner.socket.sent), before)
+
+    def test_nonstandard_protocol_limit_and_undocumented_scaling(self):
+        c = constants()
+        c['pixTypes'][1]['pixMax'] = 256
+        self.handshake(c=c, cfg=config(typ='Example16'))
+        self.assertIsNotNone(self.ext.SetTestMode('rgbwCycle', pixPortNum=4, pixNum=256))
+        self.reply({'status': {'mode': 'testData', 'params': {'op': 'rgbwCycle'}}})
+        self.assertIsNone(self.ext.SetTestMode('rgbwCycle', pixNum=257))
+        self.ext.GetConfig()
+        self.reply({'config': config(typ='Example16', color='RGBW')})
+        # The published table doesn't define scaling for an arbitrary base.
+        # All-pixel tests remain available; an individual bound isn't guessed.
+        self.assertIsNotNone(self.ext.SetTestMode('rgbwCycle', pixPortNum=4))
+        self.reply({'status': {'mode': 'testData', 'params': {'op': 'rgbwCycle'}}})
+        before = len(self.owner.socket.sent)
+        self.assertIsNone(self.ext.SetTestMode('rgbwCycle', pixNum=1))
+        self.assertEqual(len(self.owner.socket.sent), before)
+
+    def test_test_mode_ui_cannot_resend_invalid_filter_after_configuration_change(self):
+        self.handshake(cfg=config(expand=True))
+        active = {'mode': 'testData', 'params': {'op': 'setColor',
+            'color': [1, 2, 3], 'pixPortNum': 8, 'pixNum': 510}}
+        self.ext._HandleNotification({'notify': 'statusChange', 'params': {'status': active}})
+        self.assertEqual(self.owner.par.Testmode.eval(), 'setColor')
+        self.ext.GetConfig()
+        self.reply({'config': config(expand=False)})
+        before = len(self.owner.socket.sent)
+        self.ext.par_Testcolorr(self.owner.par.Testcolorr)
+        self.assertIsNone(self.ext.Data['status'])
+        self.assertEqual(self.owner.par.Testmode.eval(), 'disabled')
+        self.assertEqual(len(self.owner.socket.sent), before)
+        self.ext._HandleNotification({'notify': 'statusChange', 'params': {
+            'status': {'mode': 'testData', 'params': {'op': 'setColor', 'color': [1, 2, 3]}}}})
+        self.owner.par.Testoutputmode = 'individual'
+        for invalid in (5, 0, -1, True, 1.5):
+            self.owner.par.Testoutputnum = invalid
+            self.ext.par_Testoutputnum(self.owner.par.Testoutputnum)
+            self.assertEqual(len(self.owner.socket.sent), before)
+        self.owner.par.Testoutputnum = 4
+        self.owner.par.Testpixelmode = 'individual'
+        for invalid in (1021, 0, -1, True, 1.5):
+            self.owner.par.Testpixelnum = invalid
+            self.ext.par_Testpixelnum(self.owner.par.Testpixelnum)
+            self.assertEqual(len(self.owner.socket.sent), before)
+        self.owner.par.Testpixelnum = 1020
+        self.ext.par_Testpixelnum(self.owner.par.Testpixelnum)
+        self.assertEqual(len(self.owner.socket.sent), before + 1)
+        self.assertEqual(self.owner.socket.sent[-1]['params']['pixPortNum'], 4)
+        self.assertEqual(self.owner.socket.sent[-1]['params']['pixNum'], 1020)
+
     def test_malformed_status_disarms_and_old_reply_cannot_rearm(self):
         self.handshake()
         active = {'mode': 'testData', 'params': {'op': 'setColor', 'color': [1, 2, 3], 'colorRes': '8Bit'}}

@@ -82,40 +82,54 @@ class PixliteStatisticsMixin:
                 return ''
             return ', '.join(str(v) if type(v) in (int, float) else '?' for v in value)
 
+        def publish(name, label, source, field, format_value, unavailable):
+            # Preserve existing numeric Par types and their zero fallback for
+            # saved networks. Explicitly label missing values so zero Celsius,
+            # zero FPS, or zero errors are never confused with no measurement.
+            present = field in source and source[field] is not None
+            par = getattr(self.ownerComp.par, name)
+            display_label = label if present else label + ' (Unavailable)'
+            if par.label != display_label:
+                par.label = display_label
+            par.val = format_value(source[field]) if present else unavailable
+
         stats = obj(stats)
         valid = bool(stats) and isinstance(stats.get('dev'), dict) and isinstance(stats.get('pixData'), dict)
         self.ownerComp.par.Statsvalid = valid
         dev = obj(stats.get('dev'))
         temp = obj(dev.get('temp'))
-        self.ownerComp.par.Statstemp = number(temp.get('current'))
-        self.ownerComp.par.Statstempmin = number(temp.get('min'))
-        self.ownerComp.par.Statstempmax = number(temp.get('max'))
-        self.ownerComp.par.Statscpu = number(dev.get('cpu'))
-        self.ownerComp.par.Statsbankvolt = numbers(dev.get('bankVolt'))
+        publish('Statstemp', 'Temperature °C', temp, 'current', number, 0)
+        publish('Statstempmin', 'Temp Min °C', temp, 'min', number, 0)
+        publish('Statstempmax', 'Temp Max °C', temp, 'max', number, 0)
+        publish('Statscpu', 'CPU %', dev, 'cpu', number, 0)
+        publish('Statsbankvolt', 'Bank Voltages (mV)', dev, 'bankVolt', numbers, '')
 
         pixData = obj(stats.get('pixData'))
-        self.ownerComp.par.Statsoutfps = number(pixData.get('outFrmRate'))
-        self.ownerComp.par.Statsinfps = number(pixData.get('inFrmRate'))
-        self.ownerComp.par.Statsrecfps = number(pixData.get('recFrmRate'))
-        self.ownerComp.par.Statsoverrun = number(pixData.get('overrun'))
-        self.ownerComp.par.Statsextsync = str(pixData.get('extSync', ''))
+        publish('Statsoutfps', 'Output FPS', pixData, 'outFrmRate', number, 0)
+        publish('Statsinfps', 'Input FPS', pixData, 'inFrmRate', number, 0)
+        publish('Statsrecfps', 'Received FPS', pixData, 'recFrmRate', number, 0)
+        publish('Statsoverrun', 'Overruns', pixData, 'overrun', number, 0)
+        publish('Statsextsync', 'External Sync', pixData, 'extSync', str, '')
 
         net = obj(stats.get('net'))
-        self.ownerComp.par.Statsipaddr = string(net.get('ipAddr'))
-        self.ownerComp.par.Statsnetmask = string(net.get('netmask'))
-        self.ownerComp.par.Statsgateway = string(net.get('gateway'))
+        publish('Statsipaddr', 'IP Address', net, 'ipAddr', string, '')
+        publish('Statsnetmask', 'Netmask', net, 'netmask', string, '')
+        publish('Statsgateway', 'Gateway', net, 'gateway', string, '')
 
         capability = obj(obj(self.Data.get('constants')).get('dev'))
         pixPwrOuts = obj(stats.get('pixPwrOuts')) if capability.get('pwrOut') is True else {}
-        self.ownerComp.par.Statspwrcurrent = numbers(pixPwrOuts.get('current'))
-        fuseGood = pixPwrOuts.get('fuseGood')
-        self.ownerComp.par.Statspwrfuse = ', '.join(
-            'Good' if v is True else 'Bad' if v is False else '?' for v in fuseGood
-        ) if isinstance(fuseGood, list) else ''
+        publish('Statspwrcurrent', 'Current (mA)', pixPwrOuts, 'current', numbers, '')
+
+        def fuses(values):
+            if not isinstance(values, list):
+                return ''
+            return ', '.join('Good' if v is True else 'Bad' if v is False else '?' for v in values)
+
+        publish('Statspwrfuse', 'Fuse Status', pixPwrOuts, 'fuseGood', fuses, '')
 
         diag = obj(stats.get('diag'))
-        self.ownerComp.par.Statserrcount = number(diag.get('errCnt'))
-        self.ownerComp.par.Statserrmsg = string(diag.get('err'))
+        publish('Statserrcount', 'Error Count', diag, 'errCnt', number, 0)
+        publish('Statserrmsg', 'Last Error', diag, 'err', string, '')
 
     # =========================================================================
     # Parameter Change Handlers

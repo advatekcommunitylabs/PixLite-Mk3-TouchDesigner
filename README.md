@@ -24,7 +24,7 @@ The WebSocket API handles controller management; Art-Net or sACN carries the liv
 | Local regression tests | [tests/](tests/) |
 | Change history | [CHANGELOG.md](CHANGELOG.md) |
 
-The connection first checks the controller's supported API range, then reads its actual identity, capabilities, running configuration and status. The statistics page includes a validity indicator; do not interpret cleared values as live telemetry. The RGB/RGBW editor exposes formats advertised by that controller. Five-channel and unknown configurations remain readable without applying incompatible edits.
+The connection first checks the controller's supported API range, then reads its actual identity, capabilities, running configuration and status. The statistics page includes a validity indicator and labels missing metrics as **Unavailable**. Numeric parameter types are retained for existing projects; their cleared zero is not a measurement. Scripts consuming a metric should check for its field in the current `Data['statistics']` object. The RGB/RGBW editor exposes formats advertised by that controller. Five-channel and unknown configurations remain readable without applying incompatible edits. Test filters are checked against the confirmed pixel-type limits and expanded mode, not the current strip length. An individual pixel filter is withheld if its limit cannot be established from the published API contract.
 
 ## Try it
 

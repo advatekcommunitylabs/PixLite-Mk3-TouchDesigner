@@ -10,7 +10,9 @@ Each released version is tagged in git as `vX.Y.Z`.
 
 - Negotiate the controller's supported public API version and verify identity before enabling management commands.
 - Populate pixel format and port capacity from controller constants rather than fixed assumptions.
-- Clear stale telemetry and guard configuration writes and reconnects against invalid responses.
+- Clear stale telemetry and mark missing metrics unavailable; reject malformed diagnostics.
+- Validate test filters against confirmed controller port and pixel limits, including expanded mode.
+- Guard configuration writes and reconnects against invalid responses.
 - Add local regression tests; native TouchDesigner and physical acceptance remain outstanding.
 
 ## [1.2.0] - 2026-07-07

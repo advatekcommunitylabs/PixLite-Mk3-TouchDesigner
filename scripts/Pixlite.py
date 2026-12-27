@@ -269,6 +269,17 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
                 or not (any(k in temp for k in temp_fields) or 'cpu' in dev or dev.get('bankVolt'))
                 or not any(k in pixels for k in (*pixel_fields, 'extSync'))):
             raise ValueError('Malformed or empty statistics value')
+        # Omitted diagnostics are unavailable; malformed present fields must
+        # not appear as a healthy zero error count.
+        diag = stats.get('diag', {})
+        net = stats.get('net', {})
+        if (not isinstance(diag, dict)
+                or ('errCnt' in diag and not unsigned(diag['errCnt']))
+                or ('err' in diag and not isinstance(diag['err'], str))
+                or not isinstance(net, dict)
+                or any(not isinstance(net[k], str)
+                       for k in ('ipAddr', 'netmask', 'gateway') if k in net)):
+            raise ValueError('Malformed diagnostics or network statistics')
         # The power arrays refer to physical ports, not expanded data outputs.
         if capability.get('pwrOut') is True:
             power = stats.get('pixPwrOuts', {})
@@ -341,6 +352,8 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
             return reject('Configuration refresh already in progress')
         if request_name == 'configChange' and not self._CanChangeConfig(params):
             return reject('Pixel format or capabilities are not supported by this editor')
+        if request_name == 'modeTestData' and not self._ValidTestFilters(params):
+            return reject('Test filter is outside the confirmed controller capabilities')
         if len(self._pendingRequests) >= 256:
             return reject('Too many pending requests')
 
@@ -553,9 +566,8 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
                         or max_value is None
                         or any(type(v) is not int or not 0 <= v <= max_value for v in color)):
                     raise ValueError('Malformed test color')
-            if any(type(params[k]) is not int or params[k] < 0
-                   for k in ('pixPortNum', 'pixNum') if k in params):
-                raise ValueError('Malformed test filter')
+            if not self._ValidTestFilters(params):
+                raise ValueError('Test filter is outside the confirmed controller capabilities')
         self._SyncTestModeFromStatus(status)
         self.Data['status'] = status
 
@@ -609,6 +621,10 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
         self._SyncPixelDataFromDevice(config)
         self.Data['config'] = config
         self._configFresh = True
+        # A configuration change can narrow the bounds of an earlier test.
+        status = self.Data.get('status') or {}
+        if status.get('mode') == 'testData' and not self._ValidTestFilters(status.get('params')):
+            self._InvalidateStatus()
 
     def _OnResponse(self, response_type, result):
         if response_type in ('configRead', 'configChange'):

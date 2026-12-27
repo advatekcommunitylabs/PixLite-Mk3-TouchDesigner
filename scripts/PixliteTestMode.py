@@ -43,9 +43,11 @@ class PixliteTestModeMixin:
         if mode == 'setColor':
             params['color'] = list(color[:count])
             params['colorRes'] = colorRes
-        if pixPortNum > 0:
+        # Keep invalid types/negative inputs intact for central validation,
+        # rather than silently broadening the filter to "all".
+        if type(pixPortNum) is not int or pixPortNum != 0:
             params['pixPortNum'] = pixPortNum
-        if pixNum > 0:
+        if type(pixNum) is not int or pixNum != 0:
             params['pixNum'] = pixNum
 
         return self._SendRequest('modeTestData', params=params, callback=callback)
@@ -53,6 +55,53 @@ class PixliteTestModeMixin:
     # =========================================================================
     # Internal Methods
     # =========================================================================
+
+    def _ValidTestFilters(self, params):
+        """Check API v1.9 Table 44 against the confirmed running configuration."""
+        if not self._configFresh or not isinstance(params, dict):
+            return False
+        ports = (self.Data.get('constants') or {}).get('dev', {}).get('pixPorts')
+        pix = (self.Data.get('config') or {}).get('pix', {})
+        cap = self._PixelType(pix.get('pixType'))
+        expanded = pix.get('expand')
+        color = pix.get('colorType')
+        fmt = pix.get('inFormat')
+        components = {'RGB': 3, 'RGBW': 4, 'RGBWX': 5}.get(color)
+        bytes_per_component = {'8Bit': 1, '16BitHL': 2, '16BitLH': 2}.get(fmt)
+        if (type(ports) is not int or ports <= 0 or type(expanded) is not bool
+                or not cap or components is None or color not in cap['colorTypes']
+                or bytes_per_component is None
+                or (bytes_per_component == 2 and cap['bitRes'] <= 8)
+                or (expanded and cap['canExpand'] is not True)):
+            return False
+        base = cap['pixMaxExp' if expanded else 'pixMax']
+        if base <= 0:
+            return False
+
+        port = params.get('pixPortNum', 0)
+        pixel = params.get('pixNum', 0)
+        if (type(port) is not int or not 0 <= port <= ports * (2 if expanded else 1)
+                or type(pixel) is not int or pixel < 0):
+            return False
+        if pixel == 0:
+            return True  # all pixels, even when an individual bound is unavailable
+
+        # Section 7.1.1.1 Table 16 bases the limits on RGB8 capacity:
+        # six RGB8 universe-equivalents are 1020 pixels; for RGBW and
+        # RGBWX the table gives 768 and 612. 16-bit doubles channel use.
+        # Non-whole-universe RGB8 bases are exact for RGB8, but the public
+        # table cannot establish their scaled limit for other formats.
+        # In that case, don't guess an individual-pixel upper bound.
+        channels = components * bytes_per_component
+        if channels == 3:
+            maximum = base
+        elif base % 170 == 0:
+            maximum = (base // 170) * (512 // channels)
+        else:
+            return False
+        # Pixels beyond configured pixCount are legal and blank shorter
+        # outputs; the protocol maximum, not pixCount, is the filter limit.
+        return pixel <= maximum
 
     def _DisarmTestMode(self):
         was_syncing = self._syncingFromDevice
@@ -66,6 +115,9 @@ class PixliteTestModeMixin:
         # Non-mode edits are never a command to start a test. Only a fresh,
         # confirmed matching device operation may be adjusted.
         status = self.Data.get('status') or {}
+        if status.get('mode') == 'testData' and not self._ValidTestFilters(status.get('params')):
+            self._InvalidateStatus()
+            return
         mode = self.ownerComp.par.Testmode.eval()
         if (status.get('mode') == 'testData' and mode in ('rgbwCycle', 'colorFade', 'setColor')
                 and status.get('params', {}).get('op') == mode
@@ -91,11 +143,15 @@ class PixliteTestModeMixin:
         # Convert menu selections to API values
         pixPortNum = 0  # 0 = all
         if self.ownerComp.par.Testoutputmode.eval() == 'individual':
-            pixPortNum = int(self.ownerComp.par.Testoutputnum.eval())
+            pixPortNum = self.ownerComp.par.Testoutputnum.eval()
+            if type(pixPortNum) is not int or pixPortNum < 1:
+                return  # invalid individual filter must not become "all"
 
         pixNum = 0  # 0 = all
         if self.ownerComp.par.Testpixelmode.eval() == 'individual':
-            pixNum = int(self.ownerComp.par.Testpixelnum.eval())
+            pixNum = self.ownerComp.par.Testpixelnum.eval()
+            if type(pixNum) is not int or pixNum < 1:
+                return
 
         self.SetTestMode(mode, color=color, colorRes=colorRes,
                          pixPortNum=pixPortNum, pixNum=pixNum)
