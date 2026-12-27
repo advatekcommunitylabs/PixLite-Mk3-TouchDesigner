@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Each released version is tagged in git as `vX.Y.Z`.
 
+## [Unreleased]
+
+- Negotiate the controller's supported public API version and verify identity before enabling management commands.
+- Populate pixel format and port capacity from controller constants rather than fixed assumptions.
+- Clear stale telemetry and guard configuration writes and reconnects against invalid responses.
+- Add local regression tests; native TouchDesigner and physical acceptance remain outstanding.
+
 ## [1.2.0] - 2026-07-07
 
 ### Added

@@ -9,6 +9,9 @@ This module provides pixel output configuration including:
 """
 
 
+from itertools import permutations
+
+
 class PixlitePixelOutputsMixin:
     """Pixel output configuration for Pixlite extension."""
 
@@ -32,31 +35,63 @@ class PixlitePixelOutputsMixin:
         }
         return self._SendRequest('configChange', params=params, callback=callback)
 
+    def _PixelType(self, name):
+        constants = self.Data.get('constants') or {}
+        matches = [pt for pt in constants.get('pixTypes', [])
+                   if isinstance(pt, dict) and pt.get('pixType') == name]
+        if len(matches) != 1:
+            return None
+        pt = matches[0]
+        if (not isinstance(pt.get('colorTypes'), list) or
+                any(not isinstance(v, str) for v in pt['colorTypes']) or
+                type(pt.get('bitRes')) is not int or pt['bitRes'] <= 0 or
+                type(pt.get('canExpand')) is not bool or
+                type(pt.get('pixMax')) is not int or pt['pixMax'] <= 0 or
+                type(pt.get('pixMaxExp')) is not int or pt['pixMaxExp'] < 0):
+            return None
+        return pt
+
     def PopulatePixelTypeMenu(self):
-        """
-        Populate Pixtype menu from device constants.
-        Should be called after constants are received.
-        """
-        constants = self.Data.get('constants')
-        if not constants:
+        constants = self.Data.get('constants') or {}
+        names = list(dict.fromkeys(pt['pixType'] for pt in constants.get('pixTypes', [])
+                     if isinstance(pt, dict) and isinstance(pt.get('pixType'), str)
+                     and pt['pixType'] and self._PixelType(pt['pixType'])))
+        if names:
+            self.ownerComp.par.Pixtype.menuNames = names
+            self.ownerComp.par.Pixtype.menuLabels = names
+
+    def _SetCapabilityMenus(self, pixel_type, color=None, fmt=None):
+        cap = self._PixelType(pixel_type)
+        colors = list(dict.fromkeys(cap['colorTypes'])) if cap else []
+        formats = ['8Bit']
+        if cap and cap['bitRes'] > 8:
+            formats += ['16BitHL', '16BitLH']
+        # Keep unknown received values visible; do not convert to a default
+        # or send them back when modifying a config with a newer API.
+        if color and color not in colors:
+            colors.append(color)
+        if fmt and fmt not in formats:
+            formats.append(fmt)
+        for par, choices in ((self.ownerComp.par.Pixcolortype, colors),
+                             (self.ownerComp.par.Pixinformat, formats)):
+            if choices:
+                par.menuNames = choices
+                par.menuLabels = choices
+
+    def _SetPortColorMenus(self, color):
+        if color not in ('RGB', 'RGBW'):
             return
-
-        pixTypes = constants.get('pixTypes', [])
-        if not pixTypes:
-            return
-
-        # Build menu names and labels from pixTypes
-        menuNames = []
-        menuLabels = []
-        for pt in pixTypes:
-            name = pt.get('pixType', '')
-            if name:
-                menuNames.append(name)
-                menuLabels.append(name)
-
-        if menuNames:
-            self.ownerComp.par.Pixtype.menuNames = menuNames
-            self.ownerComp.par.Pixtype.menuLabels = menuLabels
+        choices = [''.join(p) for p in permutations(color)]
+        if hasattr(self.ownerComp.seq, 'Port'):
+            seq = self.ownerComp.seq.Port
+            for i in range(seq.numBlocks):
+                par = seq[i].par.Portcolororder
+                names = choices[:]
+                current = par.eval()
+                if current and current not in names:
+                    names.append(current)
+                par.menuNames = names
+                par.menuLabels = names
 
     # =========================================================================
     # Internal Methods
@@ -75,7 +110,13 @@ class PixlitePixelOutputsMixin:
         try:
             # Pixel type
             if 'pixType' in pix:
+                menu = self.ownerComp.par.Pixtype
+                names = list(menu.menuNames or [])
+                if pix['pixType'] not in names:
+                    menu.menuNames = names + [pix['pixType']]
+                    menu.menuLabels = names + [pix['pixType']]
                 self.ownerComp.par.Pixtype = pix['pixType']
+            self._SetCapabilityMenus(pix.get('pixType'), pix.get('colorType'), pix.get('inFormat'))
             if 'colorType' in pix:
                 self.ownerComp.par.Pixcolortype = pix['colorType']
 
@@ -157,12 +198,15 @@ class PixlitePixelOutputsMixin:
 
     def par_Pixtype(self, par):
         """Handle pixel type change (UI only, no auto-apply)."""
-        pass  # No API call - changes applied via Apply/Save buttons
+        if not self._syncingFromDevice:
+            self._SetCapabilityMenus(par.eval())
+            self._UpdateStatusParams()
 
     def par_Pixcolortype(self, par):
         """Handle color type change (UI only, no auto-apply)."""
         if self._syncingFromDevice:
             return
+        self._SetPortColorMenus(par.eval())
         # Recalculate auto-patch when color type changes (affects channels per pixel)
         if hasattr(self, '_ApplyAutoPatch'):
             self._ApplyAutoPatch()
@@ -271,15 +315,12 @@ class PixlitePixelOutputsMixin:
         if liveIntSrc == 'disabled':
             liveIntSrc = ''
 
-        # Get current config for fields we don't expose in UI
-        currentConfig = self.Data.get('config', {}).get('pix', {})
-
-        # Build complete pix config - API requires all fields
+        # Leave unexposed fields (including frequency, brightness scaling and
+        # current controls) untouched. configChange accepts a partial object.
         pixConfig = {
             'dataSrc': self.ownerComp.par.Pixdatasrc.eval(),
             'pixType': self.ownerComp.par.Pixtype.eval(),
             'colorType': colorType,
-            'freq': currentConfig.get('freq', 800),
             'expand': self.ownerComp.par.Pixexpand.eval(),
             'inFormat': self.ownerComp.par.Pixinformat.eval(),
             'pixsSpanUni': self.ownerComp.par.Pixspanuni.eval(),
@@ -292,8 +333,6 @@ class PixlitePixelOutputsMixin:
             'liveIntUni': int(self.ownerComp.par.Pixliveintuni.eval()),
             'liveIntCh': int(self.ownerComp.par.Pixliveintch.eval()),
             'pbMode': self.ownerComp.par.Pixpbmode.eval(),
-            'curCtrlGbl': currentConfig.get('curCtrlGbl', 0),
-            'curCtrlCol': list(currentConfig.get('curCtrlCol', [0, 0, 0, 0])),
         }
 
         # Send config

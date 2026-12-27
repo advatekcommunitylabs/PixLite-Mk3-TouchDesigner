@@ -9,6 +9,9 @@ This module provides aux port (DMX512) configuration including:
 """
 
 
+from itertools import permutations
+
+
 class PixliteAuxPortMixin:
     """Aux port (DMX512) configuration for Pixlite extension."""
 
@@ -42,9 +45,22 @@ class PixliteAuxPortMixin:
             self.ownerComp.par.Auxholdlast = get('holdLastFrm', False)
             self.ownerComp.par.Auxdropframe = get('dropFrmOnOvrn', True)
             self.ownerComp.par.Auxpbmode = get('pbMode', 'Play')
-            self.ownerComp.par.Auxcolortype = get('colorType', 'RGB')
-            self.ownerComp.par.Auxinformat = get('inFormat', '8Bit')
-            self.ownerComp.par.Auxcolororder = get('colorOrder', 'RGB')
+            color = get('colorType', 'RGB')
+            fmt = get('inFormat', '8Bit')
+            order = get('colorOrder', 'RGB')
+            for par, values, current in (
+                    (self.ownerComp.par.Auxcolortype, ['RGB', 'RGBW'], color),
+                    (self.ownerComp.par.Auxinformat, ['8Bit', '16BitHL', '16BitLH'], fmt),
+                    (self.ownerComp.par.Auxcolororder,
+                     [''.join(v) for v in permutations(color)] if color in ('RGB', 'RGBW') else [], order)):
+                if current and current not in values:
+                    values.append(current)
+                if values:
+                    par.menuNames = values
+                    par.menuLabels = values
+            self.ownerComp.par.Auxcolortype = color
+            self.ownerComp.par.Auxinformat = fmt
+            self.ownerComp.par.Auxcolororder = order
 
             # External intensity - enabled if liveIntSrc is not empty
             liveIntSrc = get('liveIntSrc', '')
@@ -83,7 +99,10 @@ class PixliteAuxPortMixin:
 
     def par_Auxcolortype(self, par):
         """Handle color type change (UI only, no auto-apply)."""
-        pass
+        if not self._syncingFromDevice and par.eval() in ('RGB', 'RGBW'):
+            values = [''.join(v) for v in permutations(par.eval())]
+            self.ownerComp.par.Auxcolororder.menuNames = values
+            self.ownerComp.par.Auxcolororder.menuLabels = values
 
     def par_Auxinformat(self, par):
         """Handle input format change (UI only, no auto-apply)."""

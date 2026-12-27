@@ -5,7 +5,7 @@ Bring generative visuals and interactive installations to life on PixLite Mk3. T
 [Explore TouchDesigner by Derivative](https://derivative.ca/product) · [Learn TouchDesigner](https://derivative.ca/learn)
 
 > [!IMPORTANT]
-> This is a community project, not an officially supported Advatek integration. It targets PixLite WebSocket API v1.7; exact TouchDesigner builds and controller firmware compatibility have not been formally qualified.
+> This is a community project, not an officially supported Advatek integration. The source negotiates the highest mutually supported PixLite WebSocket API from v1.7–v1.9. Newer firmware is only accepted when it advertises a compatible minor version. This update has offline regression coverage; native TouchDesigner and physical controller compatibility still need qualification.
 
 ## What you can do
 
@@ -13,7 +13,18 @@ Bring generative visuals and interactive installations to life on PixLite Mk3. T
 - Read and adjust system, pixel-output and auxiliary-port settings.
 - Identify controllers, run test patterns and view controller statistics.
 
-The WebSocket API handles controller management; Art-Net or sACN carries the live pixels. The Input page can infer addressing from the first pixel output or accept manual settings.
+The WebSocket API handles controller management; Art-Net or sACN carries the live pixels. The Input page can infer addressing from the first pixel output or accept manual settings. Disconnecting the management connection does **not** stop the POP transmitter. Disable the native output separately when setting up or testing a project. SHOWTime scene/playlist control is not implemented by this component.
+
+## What is included
+
+| Part | Location |
+| --- | --- |
+| TouchDesigner component | [tox/Pixlite.tox](tox/Pixlite.tox) |
+| External Python extensions | [scripts/](scripts/) |
+| Local regression tests | [tests/](tests/) |
+| Change history | [CHANGELOG.md](CHANGELOG.md) |
+
+The connection first checks the controller's supported API range, then reads its actual identity, capabilities, running configuration and status. The statistics page includes a validity indicator; do not interpret cleared values as live telemetry. The RGB/RGBW editor exposes formats advertised by that controller. Five-channel and unknown configurations remain readable without applying incompatible edits.
 
 ## Try it
 
@@ -25,7 +36,19 @@ You need a PixLite Mk3 and TouchDesigner on Windows or macOS, with POPs, Python 
 4. Add [`tox/Pixlite.tox`](tox/Pixlite.tox) to a spare project. Enter the controller IP address and credentials on the **Connection** page and connect.
 5. Read the controller settings first. Select your **Pixel Data POP** on the **Input** page and match the data source, local network interface and addressing to the controller. Check output at low intensity.
 
-Use a trusted control network; the component connects over unencrypted WebSocket (`ws://`). Test on a spare controller or back up settings before changing its patch. Changes can affect live output, and saving writes them to the controller.
+Use a trusted control network; the component connects over unencrypted WebSocket (`ws://`). Treat the project and authenticated WebSocket URL as credentials; do not share them. Test on a spare controller and back up settings before changing its patch. Changes can affect live output, and saving writes them to the controller.
+
+## Development and validation
+
+Run the local Python tests from the repository root:
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+The tests load the actual Python extension with a minimal TouchDesigner host double, synthetic controller responses and a loopback-only HTTP endpoint. They exercise negotiation, identity, reconnect, stale responses, configuration and telemetry. They do not launch TouchDesigner or transmit pixels. See the [published PixLite API documentation](https://www.advateklighting.com/en-us/downloads/developer-documentation) for the controller contract.
+
+Before release, open the existing `.tox` with the external scripts in an isolated project, verify all custom parameters and callbacks, and check a supported older firmware and a newer compatible firmware. With output disabled initially, confirm the handshake, actual device constants, port count, status, configuration readback, test-mode and reconnect behavior. Then validate native Art-Net and sACN addressing (including universe boundaries and 16-bit order), POP output and device state restoration on a spare low-intensity test setup.
 
 ## Project status and community
 

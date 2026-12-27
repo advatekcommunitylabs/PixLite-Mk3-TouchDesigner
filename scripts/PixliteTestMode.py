@@ -30,9 +30,18 @@ class PixliteTestModeMixin:
         if mode == 'disabled':
             return self._SendRequest('modeLive', callback=callback)
 
+        if mode not in ('rgbwCycle', 'colorFade', 'setColor'):
+            return None
+        if mode == 'setColor':
+            config = self.Data.get('config') or {}
+            count = {'RGB': 3, 'RGBW': 4}.get(config.get('pix', {}).get('colorType'))
+            max_value = {'8Bit': 255, '16Bit': 65535}.get(colorRes)
+            if (count is None or max_value is None or not isinstance(color, (list, tuple))
+                    or len(color) < count or any(type(v) is not int or not 0 <= v <= max_value for v in color[:count])):
+                return None
         params = {'op': mode}
-        if mode == 'setColor' and color:
-            params['color'] = color
+        if mode == 'setColor':
+            params['color'] = list(color[:count])
             params['colorRes'] = colorRes
         if pixPortNum > 0:
             params['pixPortNum'] = pixPortNum
@@ -84,15 +93,22 @@ class PixliteTestModeMixin:
             params = status.get('params', {})
 
             # Map device mode to parameter value
-            if mode == 'live':
+            if mode != 'testData':
+                # Showing a previous test selection in playback/record mode
+                # could make the next color edit unexpectedly start that test.
                 self.ownerComp.par.Testmode = 'disabled'
-            elif mode == 'testData':
-                op_mode = params.get('op', 'rgbwCycle')
+            else:
+                op_mode = params.get('op')
+                if op_mode not in ('rgbwCycle', 'colorFade', 'setColor'):
+                    self.ownerComp.par.Testmode = 'disabled'
+                    return  # newer test modes aren't editable here
                 self.ownerComp.par.Testmode = op_mode
 
                 # Sync color if setColor mode
                 if op_mode == 'setColor':
-                    color = params.get('color', [0, 0, 0, 0])
+                    color = params.get('color', [])
+                    if not isinstance(color, list):
+                        return
                     self.ownerComp.par.Testcolorr = color[0] if len(color) > 0 else 0
                     self.ownerComp.par.Testcolorg = color[1] if len(color) > 1 else 0
                     self.ownerComp.par.Testcolorb = color[2] if len(color) > 2 else 0
@@ -124,28 +140,37 @@ class PixliteTestModeMixin:
         self._ApplyTestMode()
 
     def par_Testcolorr(self, par):
-        self._ApplyTestMode()
+        if self.ownerComp.par.Testmode.eval() != "disabled":
+            self._ApplyTestMode()
 
     def par_Testcolorg(self, par):
-        self._ApplyTestMode()
+        if self.ownerComp.par.Testmode.eval() != "disabled":
+            self._ApplyTestMode()
 
     def par_Testcolorb(self, par):
-        self._ApplyTestMode()
+        if self.ownerComp.par.Testmode.eval() != "disabled":
+            self._ApplyTestMode()
 
     def par_Testcolorw(self, par):
-        self._ApplyTestMode()
+        if self.ownerComp.par.Testmode.eval() != "disabled":
+            self._ApplyTestMode()
 
     def par_Testcolorres(self, par):
-        self._ApplyTestMode()
+        if self.ownerComp.par.Testmode.eval() != "disabled":
+            self._ApplyTestMode()
 
     def par_Testoutputmode(self, par):
-        self._ApplyTestMode()
+        if self.ownerComp.par.Testmode.eval() != "disabled":
+            self._ApplyTestMode()
 
     def par_Testoutputnum(self, par):
-        self._ApplyTestMode()
+        if self.ownerComp.par.Testmode.eval() != "disabled":
+            self._ApplyTestMode()
 
     def par_Testpixelmode(self, par):
-        self._ApplyTestMode()
+        if self.ownerComp.par.Testmode.eval() != "disabled":
+            self._ApplyTestMode()
 
     def par_Testpixelnum(self, par):
-        self._ApplyTestMode()
+        if self.ownerComp.par.Testmode.eval() != "disabled":
+            self._ApplyTestMode()
