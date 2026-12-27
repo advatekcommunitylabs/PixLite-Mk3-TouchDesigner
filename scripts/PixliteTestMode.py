@@ -54,6 +54,24 @@ class PixliteTestModeMixin:
     # Internal Methods
     # =========================================================================
 
+    def _DisarmTestMode(self):
+        was_syncing = self._syncingFromDevice
+        self._syncingFromDevice = True
+        try:
+            self.ownerComp.par.Testmode = 'disabled'
+        finally:
+            self._syncingFromDevice = was_syncing
+
+    def _ApplyConfirmedTestMode(self, color_only=False):
+        # Non-mode edits are never a command to start a test. Only a fresh,
+        # confirmed matching device operation may be adjusted.
+        status = self.Data.get('status') or {}
+        mode = self.ownerComp.par.Testmode.eval()
+        if (status.get('mode') == 'testData' and mode in ('rgbwCycle', 'colorFade', 'setColor')
+                and status.get('params', {}).get('op') == mode
+                and (not color_only or mode == 'setColor')):
+            self._ApplyTestMode()
+
     def _ApplyTestMode(self):
         """Apply test mode settings from parameters."""
         if self._syncingFromDevice:
@@ -140,37 +158,28 @@ class PixliteTestModeMixin:
         self._ApplyTestMode()
 
     def par_Testcolorr(self, par):
-        if self.ownerComp.par.Testmode.eval() != "disabled":
-            self._ApplyTestMode()
+        self._ApplyConfirmedTestMode(color_only=True)
 
     def par_Testcolorg(self, par):
-        if self.ownerComp.par.Testmode.eval() != "disabled":
-            self._ApplyTestMode()
+        self._ApplyConfirmedTestMode(color_only=True)
 
     def par_Testcolorb(self, par):
-        if self.ownerComp.par.Testmode.eval() != "disabled":
-            self._ApplyTestMode()
+        self._ApplyConfirmedTestMode(color_only=True)
 
     def par_Testcolorw(self, par):
-        if self.ownerComp.par.Testmode.eval() != "disabled":
-            self._ApplyTestMode()
+        self._ApplyConfirmedTestMode(color_only=True)
 
     def par_Testcolorres(self, par):
-        if self.ownerComp.par.Testmode.eval() != "disabled":
-            self._ApplyTestMode()
+        self._ApplyConfirmedTestMode(color_only=True)
 
     def par_Testoutputmode(self, par):
-        if self.ownerComp.par.Testmode.eval() != "disabled":
-            self._ApplyTestMode()
+        self._ApplyConfirmedTestMode()
 
     def par_Testoutputnum(self, par):
-        if self.ownerComp.par.Testmode.eval() != "disabled":
-            self._ApplyTestMode()
+        self._ApplyConfirmedTestMode()
 
     def par_Testpixelmode(self, par):
-        if self.ownerComp.par.Testmode.eval() != "disabled":
-            self._ApplyTestMode()
+        self._ApplyConfirmedTestMode()
 
     def par_Testpixelnum(self, par):
-        if self.ownerComp.par.Testmode.eval() != "disabled":
-            self._ApplyTestMode()
+        self._ApplyConfirmedTestMode()

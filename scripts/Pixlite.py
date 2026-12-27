@@ -26,6 +26,7 @@ from PixliteInput import PixliteInputMixin
 _MIN_MINOR = 7
 _MAX_MINOR = 9
 _READ_REQUESTS = {'version', 'constantRead', 'configRead', 'statusRead', 'statisticRead'}
+_STATUS_REQUESTS = {'statusRead', 'modeLive', 'modeTestData', 'identify'}
 _RESULT_KEYS = {'constantRead': 'constant', 'configRead': 'config',
                 'configChange': 'config', 'statusRead': 'status',
                 'statisticRead': 'statistic', 'modeLive': 'status',
@@ -164,6 +165,7 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
         self._configRefreshPending = False
         self._closing = False
         self._statSerial = 0
+        self._statusEpoch = 0
         self._subscriptions = set()
         self._statsWanted = False
         self._statsRequestEpoch = 0
@@ -223,6 +225,12 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
         for key in ('config', 'status', 'statistics', 'constants', 'version'):
             self.Data[key] = None
         self._InvalidateStatistics()
+        self._InvalidateStatus()
+
+    def _InvalidateStatus(self):
+        self._statusEpoch += 1
+        self.Data['status'] = None
+        self._DisarmTestMode()
 
     def _InvalidateStatistics(self):
         self._statSerial += 1
@@ -233,24 +241,41 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
         if (not isinstance(stats, dict) or not isinstance(stats.get('dev'), dict)
                 or not isinstance(stats.get('pixData'), dict)):
             raise ValueError('Invalid statistics object')
-        # A missing optional metric is different from a malformed value.
-        # Avoid publishing a malformed sample as healthy zero-valued telemetry.
+        # Validate the public statistics fields displayed by this component.
+        # Missing optional metrics aren't measurements, and unknown fields stay
+        # untouched in the original statistic object.
         def numeric(v):
             return type(v) in (int, float) and -16777216 <= v <= 4294967295
+
+        def unsigned(v):
+            return type(v) is int and 0 <= v <= 4294967295
+
+        def array(values, size, validate):
+            return (isinstance(values, list) and
+                    (type(size) is not int or len(values) == size) and
+                    all(validate(v) for v in values))
+
+        capability = (self.Data.get('constants') or {}).get('dev', {})
         dev, pixels = stats['dev'], stats['pixData']
         temp = dev.get('temp', {})
+        temp_fields = ('current', 'min', 'max')
+        pixel_fields = ('inFrmRate', 'outFrmRate', 'recFrmRate', 'overrun')
         if (not isinstance(temp, dict)
-                or any(not numeric(temp[k]) for k in ('current', 'min', 'max') if k in temp)
-                or ('cpu' in dev and not numeric(dev['cpu']))
-                or any(not numeric(pixels[k]) for k in ('inFrmRate', 'outFrmRate', 'recFrmRate', 'overrun') if k in pixels)):
-            raise ValueError('Malformed statistics value')
-        if (self.Data.get('constants') or {}).get('dev', {}).get('pwrOut') is True:
+                or any(not numeric(temp[k]) for k in temp_fields if k in temp)
+                or ('cpu' in dev and (not numeric(dev['cpu']) or not 0 <= dev['cpu'] <= 100))
+                or ('bankVolt' in dev and not array(dev['bankVolt'], capability.get('pwrBanksIn'), unsigned))
+                or any(not unsigned(pixels[k]) for k in pixel_fields if k in pixels)
+                or ('extSync' in pixels and type(pixels['extSync']) is not bool)
+                or not (any(k in temp for k in temp_fields) or 'cpu' in dev or dev.get('bankVolt'))
+                or not any(k in pixels for k in (*pixel_fields, 'extSync'))):
+            raise ValueError('Malformed or empty statistics value')
+        # The power arrays refer to physical ports, not expanded data outputs.
+        if capability.get('pwrOut') is True:
             power = stats.get('pixPwrOuts', {})
+            ports = capability['pixPorts']
             if (not isinstance(power, dict)
-                    or ('current' in power and (not isinstance(power['current'], list)
-                        or any(not numeric(v) for v in power['current'])))
-                    or ('fuseGood' in power and (not isinstance(power['fuseGood'], list)
-                        or any(type(v) is not bool for v in power['fuseGood'])))):
+                    or ('current' in power and not array(power['current'], ports, unsigned))
+                    or ('fuseGood' in power and not array(power['fuseGood'], ports, lambda v: type(v) is bool))):
                 raise ValueError('Malformed power statistics')
         self._SyncStatisticsToParams(stats)
         self.Data['statistics'] = stats
@@ -287,6 +312,9 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
             self.Data['constants'] = None
         if pending['request_type'] == 'statisticRead':
             self._InvalidateStatistics()
+        if (pending['request_type'] in _STATUS_REQUESTS and
+                pending.get('status_epoch') == self._statusEpoch):
+            self._InvalidateStatus()
         if pending['callback']:
             try:
                 pending['callback'](None, error)
@@ -324,13 +352,24 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
             self._configFresh = False
 
         pending = {'callback': callback, 'request_type': request_name, 'deadline': time.monotonic() + 5}
+        if request_name in _STATUS_REQUESTS:
+            self._statusEpoch += 1
+            pending['status_epoch'] = self._statusEpoch
+            if request_name != 'statusRead':
+                # Wait for the acknowledgement before another parameter edit
+                # can reapply a test. Do not change the user's selection here.
+                self.Data['status'] = None
         self._pendingRequests[msg_id] = pending
         generation = self._generation
         try:
-            self.websocketDat.sendText(dumps(message, separators=(',', ':'), allow_nan=False))
+            sent = self.websocketDat.sendText(dumps(message, separators=(',', ':'), allow_nan=False))
+            # TouchDesigner's WebsocketDAT returns a negative value on error.
+            if type(sent) is int and sent < 0:
+                raise OSError('WebSocket send failed')
         except Exception:
-            self._pendingRequests.pop(msg_id, None)
-            self._CompleteError(pending, {'code': -1, 'msg': 'Request send failed'})
+            unsent = self._pendingRequests.pop(msg_id, None)
+            if unsent is not None:
+                self._CompleteError(unsent, {'code': -1, 'msg': 'Request send failed'})
             return None
         run(lambda: self._ExpireRequest(msg_id, generation), delayMilliSeconds=5000, wallTime=True)
         return msg_id
@@ -419,6 +458,14 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
         if error is not None:
             self._CompleteError(pending, error)
             return
+        if request_type in _STATUS_REQUESTS and pending.get('status_epoch') != self._statusEpoch:
+            # A newer notification or request is authoritative. During the
+            # handshake, a valid newer status can satisfy the initial read.
+            if request_type == 'statusRead' and self._connecting and self.Data.get('status') is not None:
+                result = dict(result, status=self.Data['status'])
+            else:
+                self._CompleteError(pending, {'code': -1, 'msg': 'Status response superseded'})
+                return
         try:
             self._OnResponse(request_type, result)
         except Exception:
@@ -439,12 +486,23 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
     def _HandleNotification(self, data):
         notify_type = data.get('notify')
         params = data.get('params', {})
+        if (notify_type == 'statusChange' and self._socketOpen and
+                (self._connecting or self._connected) and not self._serverDisconnecting):
+            self._statusEpoch += 1
+            try:
+                self._AcceptStatus(params.get('status') if isinstance(params, dict) else None)
+            except Exception:
+                self._InvalidateStatus()
+                return
+            self.DoCallback('onStatusChanged', {'ownerComp': self.ownerComp, 'status': self.Data['status']})
+            return
         if not isinstance(notify_type, str) or not isinstance(params, dict):
             return
         if notify_type == 'disconnect':
             self._serverDisconnecting = True
             self._configFresh = False
             self._InvalidateStatistics()
+            self._InvalidateStatus()
             self.DoCallback('onServerDisconnect', {
                 'ownerComp': self.ownerComp, 'reason': params.get('reason', 'unknown')
             })
@@ -472,9 +530,6 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
             else:
                 self.GetConfig()
             self.DoCallback('onConfigChanged', {'ownerComp': self.ownerComp, 'params': params})
-        elif notify_type == 'statusChange':
-            self._AcceptStatus(params.get('status'))
-            self.DoCallback('onStatusChanged', {'ownerComp': self.ownerComp, 'status': self.Data['status']})
         else:
             self.DoCallback('onNotification', {
                 'ownerComp': self.ownerComp, 'type': notify_type, 'params': params
@@ -482,8 +537,25 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
 
     def _AcceptStatus(self, status):
         if (not isinstance(status, dict) or not isinstance(status.get('mode'), str)
+                or not status['mode']
                 or ('params' in status and not isinstance(status['params'], dict))):
             raise ValueError('Invalid controller status')
+        if status['mode'] == 'testData':
+            params = status.get('params', {})
+            if not isinstance(params.get('op'), str) or not params['op']:
+                raise ValueError('Invalid test operation')
+            if params['op'] == 'setColor':
+                color = params.get('color')
+                max_value = {'8Bit': 255, '16Bit': 65535}.get(params.get('colorRes', '8Bit'))
+                configured = (self.Data.get('config') or {}).get('pix', {}).get('colorType')
+                expected = {'RGB': 3, 'RGBW': 4, 'RGBWX': 5}.get(configured, 3)
+                if (not isinstance(color, list) or not expected <= len(color) <= 5
+                        or max_value is None
+                        or any(type(v) is not int or not 0 <= v <= max_value for v in color)):
+                    raise ValueError('Malformed test color')
+            if any(type(params[k]) is not int or params[k] < 0
+                   for k in ('pixPortNum', 'pixNum') if k in params):
+                raise ValueError('Malformed test filter')
         self._SyncTestModeFromStatus(status)
         self.Data['status'] = status
 

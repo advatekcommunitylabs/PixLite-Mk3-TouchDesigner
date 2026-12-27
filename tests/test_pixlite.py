@@ -94,6 +94,7 @@ class Socket:
         if self.fail:
             raise OSError('closed')
         self.sent.append(json.loads(text))
+        return len(text)
 
 
 class Owner:
@@ -136,7 +137,7 @@ def version(low=0, high=9, model='PixLite A4-S Mk3', auth=False):
 def constants(model='PixLite A4-S Mk3', mac='001122334455', count=4):
     return {'dev': {'prodFamilyName': 'PixLite Mk3', 'prodName': model,
                     'macAddr': mac, 'pixPorts': count, 'maxPixUnis': 24 if count == 4 else 96,
-                    'auxPorts': 1, 'pwrOut': count == 4, 'maxPixs': 1020},
+                    'auxPorts': 1, 'pwrOut': count == 4, 'pwrBanksIn': 1, 'maxPixs': 1020},
             'pixTypes': [{'pixType': 'WS2812B', 'colorTypes': ['RGB'],
                           'bitRes': 8, 'canExpand': True, 'pixMax': 1020, 'pixMaxExp': 510},
                          {'pixType': 'Example16', 'colorTypes': ['RGB', 'RGBW', 'RGBWX'],
@@ -158,8 +159,9 @@ def config(count=4, color='RGB', fmt='8Bit', typ='WS2812B', expand=False):
             'auxPort': {}}
 
 
-STATS = {'dev': {'temp': {'current': 0, 'min': 0, 'max': 20}, 'cpu': 12},
-         'pixData': {'outFrmRate': 40}, 'pixPwrOuts': {'current': [120, 125], 'fuseGood': [True, False]}}
+STATS = {'dev': {'temp': {'current': 0, 'min': 0, 'max': 20}, 'cpu': 12, 'bankVolt': [5000]},
+         'pixData': {'outFrmRate': 40}, 'pixPwrOuts': {'current': [120, 125, 0, 0],
+                                                  'fuseGood': [True, False, True, True]}}
 
 
 class ExtensionTests(unittest.TestCase):
@@ -347,6 +349,22 @@ class ExtensionTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertFalse(self.ext._pendingRequests)
 
+    def test_native_negative_send_result_fails_immediately_once(self):
+        self.handshake()
+        receipts = []
+        self.owner.socket.sendText = lambda text: -1
+        before = len(self.scheduled)
+        self.assertIsNone(self.ext.SetConfig({'dev': {'nickname': 'Example'}}, callback=lambda *a: receipts.append(a)))
+        self.assertEqual(len(receipts), 1)
+        self.assertIsNotNone(receipts[0][1])
+        self.assertFalse(self.ext._pendingRequests)
+        self.assertEqual(len(self.scheduled), before)
+        self.assertFalse(self.ext._configFresh)
+        # A delayed response to the failed request cannot call back a second time.
+        for _, fn in self.scheduled[:]:
+            fn()
+        self.assertEqual(len(receipts), 1)
+
     def test_config_gate_and_no_synthetic_default_arrays(self):
         self.handshake()
         self.ext.GetConfig()
@@ -402,6 +420,106 @@ class ExtensionTests(unittest.TestCase):
             self.assertFalse(self.owner.par.Statsvalid.eval())
             self.assertIsNone(self.ext.Data['statistics'])
 
+    def test_domain_values_and_physical_array_lengths(self):
+        self.handshake(cfg=config(expand=True))
+        valid = copy.deepcopy(STATS)
+        valid['dev']['cpu'] = 100
+        valid['dev']['temp']['min'] = -12.5
+        valid['pixData']['outFrmRate'] = 0
+        self.ext.GetStatistics()
+        self.reply({'statistic': valid})
+        self.assertTrue(self.owner.par.Statsvalid.eval())
+        self.assertEqual(self.owner.par.Statstempmin.eval(), -12.5)
+        corrupt = [
+            ('dev', 'cpu', 101), ('dev', 'cpu', -1),
+            ('pixData', 'outFrmRate', 1.5), ('pixData', 'overrun', -1),
+            ('dev', 'bankVolt', [5000.5]), ('dev', 'bankVolt', []),
+            ('pixPwrOuts', 'current', [1]), ('pixPwrOuts', 'current', [1, 2, 3, 1.5]),
+            ('pixPwrOuts', 'fuseGood', [True]), ('pixPwrOuts', 'fuseGood', [True] * 8),
+        ]
+        for obj, field, value in corrupt:
+            with self.subTest(obj=obj, field=field, value=value):
+                malformed = copy.deepcopy(valid)
+                malformed[obj][field] = value
+                self.ext.GetStatistics()
+                self.reply({'statistic': malformed})
+                self.assertFalse(self.owner.par.Statsvalid.eval())
+                self.assertIsNone(self.ext.Data['statistics'])
+        self.ext.GetStatistics()
+        self.reply({'statistic': {'dev': {}, 'pixData': {}}})
+        self.assertFalse(self.owner.par.Statsvalid.eval())
+        self.ext.GetStatistics()
+        self.reply({'statistic': {'dev': {'cpu': 0}, 'pixData': {'outFrmRate': 0}}})
+        self.assertTrue(self.owner.par.Statsvalid.eval())
+
+    def test_malformed_status_disarms_and_old_reply_cannot_rearm(self):
+        self.handshake()
+        active = {'mode': 'testData', 'params': {'op': 'setColor', 'color': [1, 2, 3], 'colorRes': '8Bit'}}
+        self.ext.onReceiveTextWebsocket(self.owner.socket, 0, json.dumps({
+            'notify': 'statusChange', 'params': {'status': active}}))
+        self.assertEqual(self.owner.par.Testmode.eval(), 'setColor')
+        self.ext.GetStatus()
+        earlier = self.owner.socket.sent[-1]
+        self.ext.onReceiveTextWebsocket(self.owner.socket, 0, json.dumps({
+            'notify': 'statusChange', 'params': {'status': {'mode': 'playback', 'params': []}}}))
+        self.assertIsNone(self.ext.Data['status'])
+        self.assertEqual(self.owner.par.Testmode.eval(), 'disabled')
+        self.ext.onReceiveTextWebsocket(self.owner.socket, 0, json.dumps({
+            'resp': 'statusRead', 'id': earlier['id'], 'result': {'status': active}}))
+        self.assertIsNone(self.ext.Data['status'])
+        self.assertEqual(self.owner.par.Testmode.eval(), 'disabled')
+        before = len(self.owner.socket.sent)
+        self.ext.par_Testcolorr(self.owner.par.Testcolorr)
+        self.assertEqual(len(self.owner.socket.sent), before)
+        self.ext.GetStatus()
+        self.reply({'status': active})
+        self.assertEqual(self.owner.par.Testmode.eval(), 'setColor')
+        self.ext.GetStatus()
+        self.reply({'status': {'mode': 'playback', 'params': []}})
+        self.assertIsNone(self.ext.Data['status'])
+        self.assertEqual(self.owner.par.Testmode.eval(), 'disabled')
+        before = len(self.owner.socket.sent)
+        self.ext.par_Testcolorr(self.owner.par.Testcolorr)
+        self.assertEqual(len(self.owner.socket.sent), before)
+
+    def test_early_status_notification_wins_over_initial_read(self):
+        self.start()
+        self.reply(version())
+        self.reply({'constant': constants()})
+        self.reply({'config': config(), 'saved': True})
+        self.ext.onReceiveTextWebsocket(self.owner.socket, 0, json.dumps({
+            'notify': 'statusChange', 'params': {'status': {'mode': 'playback'}}}))
+        self.reply({'status': {'mode': 'testData', 'params': {'op': 'setColor', 'color': [1, 2, 3]}}})
+        self.assertTrue(self.ext.IsConnected())
+        self.assertEqual(self.ext.Data['status']['mode'], 'playback')
+        self.assertEqual(self.owner.par.Testmode.eval(), 'disabled')
+
+    def test_invalid_status_notification_or_color_is_not_armed(self):
+        self.handshake(cfg=config(color='RGBW', typ='Example16'))
+        active = {'mode': 'testData', 'params': {'op': 'setColor', 'color': [1, 2, 3, 4]}}
+        for params in ([], {'status': {'mode': 'testData', 'params': {'op': 'setColor', 'color': [1, 2, 3]}}},
+                       {'status': {'mode': 'testData', 'params': {'op': 'setColor', 'color': [1, 2, 3, 'bad']}}}):
+            self.ext.onReceiveTextWebsocket(self.owner.socket, 0, json.dumps({
+                'notify': 'statusChange', 'params': {'status': active}}))
+            self.assertEqual(self.owner.par.Testmode.eval(), 'setColor')
+            self.ext.onReceiveTextWebsocket(self.owner.socket, 0, json.dumps({
+                'notify': 'statusChange', 'params': params}))
+            self.assertIsNone(self.ext.Data['status'])
+            self.assertEqual(self.owner.par.Testmode.eval(), 'disabled')
+
+    def test_nonmode_edits_wait_for_confirmed_test_state(self):
+        self.handshake()
+        self.owner.par.Testmode = 'setColor'
+        self.ext.par_Testmode(self.owner.par.Testmode)
+        self.assertEqual(self.owner.socket.sent[-1]['req'], 'modeTestData')
+        before = len(self.owner.socket.sent)
+        self.ext.par_Testcolorr(self.owner.par.Testcolorr)
+        self.assertEqual(len(self.owner.socket.sent), before)
+        self.reply({'status': {'mode': 'testData', 'params': {
+            'op': 'setColor', 'color': [1, 2, 3], 'colorRes': '8Bit'}}})
+        self.ext.par_Testcolorr(self.owner.par.Testcolorr)
+        self.assertEqual(len(self.owner.socket.sent), before + 1)
+
     def test_playback_or_unknown_mode_does_not_replay_prior_test(self):
         self.handshake()
         self.ext._HandleNotification({'notify': 'statusChange', 'params': {'status': {
@@ -419,7 +537,7 @@ class ExtensionTests(unittest.TestCase):
         self.ext.GetStatistics()
         self.reply({'statistic': STATS})
         self.assertEqual(self.owner.par.Statstemp.eval(), 0)
-        self.assertEqual(self.owner.par.Statspwrfuse.eval(), 'Good, Bad')
+        self.assertEqual(self.owner.par.Statspwrfuse.eval(), 'Good, Bad, Good, Good')
         self.assertTrue(self.owner.par.Statsvalid.eval())
         self.run_scheduled(10000)
         self.assertFalse(self.owner.par.Statsvalid.eval())
