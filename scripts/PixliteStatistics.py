@@ -107,7 +107,7 @@ class PixliteStatisticsMixin:
         pixData = obj(stats.get('pixData'))
         publish('Statsoutfps', 'Output FPS', pixData, 'outFrmRate', number, 0)
         publish('Statsinfps', 'Input FPS', pixData, 'inFrmRate', number, 0)
-        publish('Statsrecfps', 'Received FPS', pixData, 'recFrmRate', number, 0)
+        publish('Statsrecfps', 'Recorded FPS', pixData, 'recFrmRate', number, 0)
         publish('Statsoverrun', 'Overruns', pixData, 'overrun', number, 0)
         publish('Statsextsync', 'External Sync', pixData, 'extSync', str, '')
 

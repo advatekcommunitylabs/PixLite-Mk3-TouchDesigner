@@ -163,7 +163,7 @@ PAGES = {
         {'name': 'Statsheaderframerates', 'type': 'header', 'label': 'Frame Rates'},
         {'name': 'Statsoutfps', 'type': 'int', 'default': 0, 'label': 'Output FPS', 'readOnly': True},
         {'name': 'Statsinfps', 'type': 'int', 'default': 0, 'label': 'Input FPS', 'readOnly': True},
-        {'name': 'Statsrecfps', 'type': 'int', 'default': 0, 'label': 'Received FPS', 'readOnly': True},
+        {'name': 'Statsrecfps', 'type': 'int', 'default': 0, 'label': 'Recorded FPS', 'readOnly': True},
         {'name': 'Statsextsync', 'type': 'str', 'default': '', 'label': 'External Sync', 'readOnly': True},
 
         {'name': 'Statsheadernetwork', 'type': 'header', 'label': 'Network'},

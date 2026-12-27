@@ -1,4 +1,5 @@
 from json import loads, dumps
+from ipaddress import IPv4Address
 import traceback
 import hashlib
 import base64
@@ -250,6 +251,17 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
         def unsigned(v):
             return type(v) is int and 0 <= v <= 4294967295
 
+        def ipv4(v):
+            # Table 69 uses dotted-decimal IPv4 strings, including 0.0.0.0.
+            # Don't accept integer input, shorthand, CIDR, IPv6 or bad octets.
+            if not isinstance(v, str):
+                return False
+            try:
+                IPv4Address(v)
+                return True
+            except ValueError:
+                return False
+
         def array(values, size, validate):
             return (isinstance(values, list) and
                     (type(size) is not int or len(values) == size) and
@@ -277,7 +289,7 @@ class Pixlite(CallbacksExt, PixliteSystemMixin, PixliteAuxPortMixin, PixliteTest
                 or ('errCnt' in diag and not unsigned(diag['errCnt']))
                 or ('err' in diag and not isinstance(diag['err'], str))
                 or not isinstance(net, dict)
-                or any(not isinstance(net[k], str)
+                or any(not ipv4(net[k])
                        for k in ('ipAddr', 'netmask', 'gateway') if k in net)):
             raise ValueError('Malformed diagnostics or network statistics')
         # The power arrays refer to physical ports, not expanded data outputs.

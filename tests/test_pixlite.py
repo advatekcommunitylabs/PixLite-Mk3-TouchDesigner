@@ -501,6 +501,59 @@ class ExtensionTests(unittest.TestCase):
         self.assertIsNone(self.ext.Data['statistics'])
         self.assertFalse(self.owner.par.Statsvalid.eval())
 
+    def test_ipv4_statistics_reject_invalid_network_values(self):
+        self.handshake()
+        network = {'ipAddr': '192.0.2.37', 'netmask': '255.255.255.0', 'gateway': '0.0.0.0'}
+        for field in network:
+            for invalid in ('not-an-ip', '999.0.0.0', '192.168.1', '192.168.1.1/24',
+                            '::1', '192.168.1.1:80', ' 1.2.3.4', '1.2.3.4\n',
+                            '１.2.3.4', '1.2.3.04', '', None, True, 1, []):
+                with self.subTest(field=field, invalid=invalid):
+                    self.ext.GetStatistics()
+                    self.reply({'statistic': dict(STATS, net=network)})
+                    self.assertTrue(self.owner.par.Statsvalid.eval())
+                    malformed = dict(network, **{field: invalid})
+                    self.ext.GetStatistics()
+                    self.reply({'statistic': dict(STATS, net=malformed)})
+                    self.assertFalse(self.owner.par.Statsvalid.eval())
+                    self.assertIsNone(self.ext.Data['statistics'])
+
+        self.ext.SubscribeStatistics()
+        self.reply()
+        self.ext._HandleNotification({'notify': 'statisticSub', 'params': {
+            'statistic': dict(STATS, net={'ipAddr': '0.0.0.0', 'netmask': '0.0.0.0',
+                                         'gateway': '0.0.0.0'})}})
+        self.assertTrue(self.owner.par.Statsvalid.eval())
+        self.assertEqual(self.owner.par.Statsipaddr.eval(), '0.0.0.0')
+        self.assertEqual(self.owner.par.Statsnetmask.eval(), '0.0.0.0')
+        self.assertEqual(self.owner.par.Statsgateway.eval(), '0.0.0.0')
+        self.ext._HandleNotification({'notify': 'statisticSub', 'params': {
+            'statistic': dict(STATS, net={'ipAddr': 'not-an-ip'})}})
+        self.assertFalse(self.owner.par.Statsvalid.eval())
+        self.assertIsNone(self.ext.Data['statistics'])
+        # A missing optional network field is unavailable, not an invalid sample.
+        self.ext._HandleNotification({'notify': 'statisticSub', 'params': {
+            'statistic': dict(STATS, net={'netmask': '255.255.255.255'})}})
+        self.assertTrue(self.owner.par.Statsvalid.eval())
+        self.assertEqual(self.owner.par.Statsnetmask.eval(), '255.255.255.255')
+        self.assertIn('Unavailable', self.owner.par.Statsipaddr.label)
+        self.assertIn('Unavailable', self.owner.par.Statsgateway.label)
+
+    def test_recorded_frame_rate_label_and_parameter_identity(self):
+        spec = next(p for p in PAGES['Statistics'] if p['name'] == 'Statsrecfps')
+        self.assertEqual(spec['label'], 'Recorded FPS')
+        self.assertEqual(spec['type'], 'int')
+        self.handshake()
+        self.assertEqual(self.owner.par.Statsrecfps.label, 'Recorded FPS (Unavailable)')
+        for fps in (24, 0):
+            self.ext.GetStatistics()
+            self.reply({'statistic': dict(STATS, pixData={'recFrmRate': fps})})
+            self.assertTrue(self.owner.par.Statsvalid.eval())
+            self.assertEqual(self.owner.par.Statsrecfps.eval(), fps)
+            self.assertEqual(self.owner.par.Statsrecfps.label, 'Recorded FPS')
+        self.ext._InvalidateStatistics()
+        self.assertEqual(self.owner.par.Statsrecfps.label, 'Recorded FPS (Unavailable)')
+
     def test_controller_test_filter_bounds_standard_and_expanded(self):
         # Table 44: filters use capability limits, not the configured 30 pixels.
         v = version(model='PixLite E16-S Mk3')
